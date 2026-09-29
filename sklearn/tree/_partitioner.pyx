@@ -22,7 +22,9 @@ from scipy.sparse import issparse
 from sklearn.utils._bitset cimport BITSET_DTYPE_C, init_bitset
 from sklearn.tree._utils cimport goes_left, MAX_NUM_CATEGORIES
 from sklearn.tree._splitter cimport SplitRecord
-from sklearn.utils._sorting cimport simultaneous_sort
+from sklearn.utils._sorting cimport (
+    RADIX_SORT_COUNTS_SIZE, radix_sort, simultaneous_sort
+)
 
 # Constant to switch between algorithm non zero value extract algorithm
 # in SparsePartitioner
@@ -47,6 +49,7 @@ cdef class DensePartitioner:
         float32_t[::1] feature_values,
         const uint8_t[::1] missing_values_in_feature_mask,
         const intp_t[::1] n_categories,
+        object rank_encoding,
     ):
         self.X = X
         self.y = y
@@ -68,6 +71,17 @@ cdef class DensePartitioner:
         self.means = np.empty(MAX_NUM_CATEGORIES, dtype=np.float64)
         self.sorted_cat = np.empty(MAX_NUM_CATEGORIES, dtype=np.intp)
         self.offsets = np.empty(MAX_NUM_CATEGORIES, dtype=np.intp)
+
+        self.has_rank_encoding = rank_encoding is not None
+        if self.has_rank_encoding:
+            self.codes = rank_encoding.codes
+            self.max_code = rank_encoding.max_code
+            self.uniques = rank_encoding.uniques
+            self.uniques_offset = rank_encoding.uniques_offset
+            self.node_codes = np.empty(samples.size, dtype=np.uint32)
+            self.node_codes_buffer = np.empty(samples.size, dtype=np.uint32)
+            self.samples_buffer = np.empty(samples.size, dtype=np.intp)
+            self.radix_counts = np.empty(RADIX_SORT_COUNTS_SIZE, dtype=np.intp)
 
     cdef inline void init_node_split(self, intp_t start, intp_t end) noexcept nogil:
         """Initialize splitter at the beginning of node_split."""
@@ -101,6 +115,9 @@ cdef class DensePartitioner:
             const float32_t[:, :] X = self.X
             intp_t n_missing = 0
             const uint8_t[::1] missing_values_in_feature_mask = self.missing_values_in_feature_mask
+
+        if self.has_rank_encoding and self.max_code[current_feature] >= 0:
+            return self.radix_sort_samples_and_feature_values(current_feature)
 
         # Sort samples along that feature; by copying the values into an array and
         # sorting the array in a manner which utilizes the cache more effectively.
@@ -167,6 +184,53 @@ cdef class DensePartitioner:
             if n_missing > 0:
                 return False
             return self.feature_values[self.start] == self.feature_values[end_non_missing - 1]
+
+    cdef bint radix_sort_samples_and_feature_values(
+        self, intp_t current_feature
+    ) noexcept nogil:
+        """Same as sort_samples_and_feature_values, for rank-encoded features.
+
+        Samples are sorted by radix sort on the codes of current_feature, without
+        reading X: feature_values is filled from the sorted unique values of the
+        feature. Missing values have the largest code: they end up on the right.
+        """
+        cdef:
+            intp_t i
+            intp_t start = self.start
+            intp_t n = self.end - self.start
+            intp_t* samples = &self.samples[start]
+            float32_t* feature_values = &self.feature_values[start]
+            uint32_t* node_codes = &self.node_codes[0]
+            const uint32_t* feature_codes = &self.codes[0, current_feature]
+            const float32_t* uniques = &self.uniques[self.uniques_offset[current_feature]]
+            intp_t n_missing = 0
+
+        for i in range(n):
+            node_codes[i] = feature_codes[samples[i]]
+        radix_sort(
+            node_codes, samples, n, <uint32_t> self.max_code[current_feature],
+            &self.node_codes_buffer[0], &self.samples_buffer[0], &self.radix_counts[0],
+        )
+        # The value of a sample is the unique value of its code. Codes are
+        # sorted, so uniques is read in increasing order.
+        for i in range(n):
+            feature_values[i] = uniques[node_codes[i]]
+
+        if (
+            self.missing_values_in_feature_mask is not None
+            and self.missing_values_in_feature_mask[current_feature]
+        ):
+            while n_missing < n and inlinable_isnan(feature_values[n - n_missing - 1]):
+                n_missing += 1
+        self.n_missing = n_missing
+        self.n_categories_current = self.n_categories[current_feature]
+
+        if n_missing == n:
+            return True
+        if n_missing > 0:
+            return False
+        # This feature is considered constant if (max - min <= FEATURE_THRESHOLD)
+        return feature_values[n - 1] <= feature_values[0] + FEATURE_THRESHOLD
 
     cdef void sort_categories(self, intp_t nc) noexcept nogil:
         """Sort categorical features for the Breiman shortcut.

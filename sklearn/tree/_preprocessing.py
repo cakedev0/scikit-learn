@@ -1,4 +1,4 @@
-"""Input validation and categorical encoding shared by tree-based estimators."""
+"""Input validation and encoding shared by tree-based estimators."""
 
 # Authors: The scikit-learn developers
 # SPDX-License-Identifier: BSD-3-Clause
@@ -159,7 +159,7 @@ class _TreeInputValidationMixin(_CategoricalEncodingMixin):
     """
 
     def _validate_and_preprocess_input(
-        self, X, y=None, sample_weight=None, *, reset, check_input
+        self, X, y=None, sample_weight=None, *, reset, check_input, rank_encode=False
     ):
         """Validate the inputs and encode the categorical features of X.
 
@@ -167,6 +167,9 @@ class _TreeInputValidationMixin(_CategoricalEncodingMixin):
         trees, forests and gradient boosting alike. With ``check_input=False``,
         the inputs are assumed to be already validated: only categorical features
         are encoded and the number of features is checked.
+
+        With ``rank_encode=True``, the rank encoding of X is also computed at fit
+        time, for trees with ``splitter="best"`` (see `_get_rank_encoding`).
 
         Returns
         -------
@@ -181,8 +184,9 @@ class _TreeInputValidationMixin(_CategoricalEncodingMixin):
             Validated sample weights. Only returned at fit time.
 
         fit_kwargs : dict
-            The `missing_values_in_feature_mask` and `categorical_counts`
-            arguments of `_fit_validated`. Only returned at fit time.
+            The `missing_values_in_feature_mask`, `categorical_counts` and
+            `rank_encoding` arguments of `_fit_validated`. Only returned at fit
+            time.
         """
         if check_input and reset and issparse(y):
             raise ValueError("sparse multilabel-indicator for y is not supported.")
@@ -240,5 +244,88 @@ class _TreeInputValidationMixin(_CategoricalEncodingMixin):
                 np.asarray(X.sum(axis=0)).ravel()
             ),
             "categorical_counts": self._get_n_categories(),
+            "rank_encoding": self._get_rank_encoding(X) if rank_encode else None,
         }
         return X, y, sample_weight, fit_kwargs
+
+    def _get_rank_encoding(self, X):
+        """Rank encoding of the numerical features of validated X, or None.
+
+        Best splitters on dense X sort the samples of each node by radix sort on
+        the rank encoding. Sparse splitters sort by comparison sort: None is
+        returned for sparse X.
+        """
+        if issparse(X):
+            return None
+        return _rank_encode(X, self._get_n_categories())
+
+
+class _RankEncoding:
+    """Rank encoding of the numerical features of a dense X.
+
+    Each numerical feature is encoded into the integer codes of its sorted
+    unique values (NaN, if any, being the last one). Trees use it to sort
+    samples by radix sort on the codes instead of comparison sort on X.
+
+    Attributes
+    ----------
+    codes : ndarray of shape (n_samples, n_features), dtype=uint32
+        Fortran-ordered codes of each feature. The columns of features that are
+        not encoded (categorical features) are not set.
+
+    max_code : ndarray of shape (n_features,), dtype=intp
+        Largest code of each feature, i.e. its number of unique values minus 1,
+        or -1 for features that are not encoded.
+
+    uniques : ndarray of shape (n_uniques,), dtype=float32
+        Sorted unique values of all features, concatenated: the unique values
+        of feature `j` are `uniques[uniques_offset[j]:uniques_offset[j + 1]]`.
+
+    uniques_offset : ndarray of shape (n_features + 1,), dtype=intp
+    """
+
+    def __init__(self, codes, max_code, uniques, uniques_offset):
+        self.codes = codes
+        self.max_code = max_code
+        self.uniques = uniques
+        self.uniques_offset = uniques_offset
+
+
+def _rank_encode(X, n_categories):
+    """Rank-encode the numerical features of a dense X.
+
+    Parameters
+    ----------
+    X : ndarray of shape (n_samples, n_features), dtype=float32
+        Validated training data.
+
+    n_categories : ndarray of shape (n_features,)
+        Number of categories of each feature, -1 for numerical features. Only
+        numerical features are encoded.
+
+    Returns
+    -------
+    rank_encoding : _RankEncoding
+    """
+    n_samples, n_features = X.shape
+    codes = np.empty((n_samples, n_features), dtype=np.uint32, order="F")
+    max_code = np.full(n_features, -1, dtype=np.intp)
+    n_uniques = np.zeros(n_features, dtype=np.intp)
+    all_uniques = []
+
+    for j in np.flatnonzero(np.asarray(n_categories) < 0):
+        # NaNs are sorted last and collapsed into a single unique value.
+        uniques, inverse = np.unique(X[:, j], return_inverse=True)
+        codes[:, j] = inverse.reshape(-1)
+        max_code[j] = uniques.shape[0] - 1
+        n_uniques[j] = uniques.shape[0]
+        all_uniques.append(uniques)
+
+    uniques_offset = np.zeros(n_features + 1, dtype=np.intp)
+    np.cumsum(n_uniques, out=uniques_offset[1:])
+    uniques = (
+        np.concatenate(all_uniques).astype(np.float32, copy=False)
+        if all_uniques
+        else np.empty(0, dtype=np.float32)
+    )
+    return _RankEncoding(codes, max_code, uniques, uniques_offset)

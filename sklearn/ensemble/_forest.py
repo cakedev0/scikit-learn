@@ -316,7 +316,12 @@ class BaseForest(
         """
         # Validate or convert input data
         X, y, sample_weight, fit_kwargs = self._validate_and_preprocess_input(
-            X, y, sample_weight, reset=True, check_input=True
+            X,
+            y,
+            sample_weight,
+            reset=True,
+            check_input=True,
+            rank_encode=self.estimator.splitter == "best",
         )
         has_categorical = self._categorical_encoder is not None
 

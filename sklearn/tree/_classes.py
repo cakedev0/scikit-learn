@@ -189,7 +189,13 @@ class BaseDecisionTree(
         return self.tree_.n_leaves
 
     def _fit_validated(
-        self, X, y, sample_weight, missing_values_in_feature_mask, categorical_counts
+        self,
+        X,
+        y,
+        sample_weight,
+        missing_values_in_feature_mask,
+        categorical_counts,
+        rank_encoding,
     ):
         """Build the tree from validated X, with categorical features encoded.
 
@@ -214,6 +220,11 @@ class BaseDecisionTree(
         categorical_counts : ndarray of shape (n_features,)
             Number of categories of each categorical feature, -1 for numerical
             features.
+
+        rank_encoding : _RankEncoding or None
+            Rank encoding of the numerical features of dense X, used to sort
+            samples by radix sort with `splitter="best"`. If None, samples are
+            sorted by comparison sort.
         """
         random_state = check_random_state(self.random_state)
         is_categorical = categorical_counts >= 0
@@ -475,6 +486,7 @@ class BaseDecisionTree(
             y,
             sample_weight,
             missing_values_in_feature_mask,
+            rank_encoding,
         )
 
         if self.n_outputs_ == 1 and is_classifier(self):
@@ -1022,7 +1034,12 @@ class DecisionTreeClassifier(ClassifierMixin, BaseDecisionTree):
             Fitted estimator.
         """
         X, y, sample_weight, fit_kwargs = self._validate_and_preprocess_input(
-            X, y, sample_weight, reset=True, check_input=check_input
+            X,
+            y,
+            sample_weight,
+            reset=True,
+            check_input=check_input,
+            rank_encode=self.splitter == "best",
         )
         return self._fit_validated(X, y, sample_weight, **fit_kwargs)
 
@@ -1416,7 +1433,12 @@ class DecisionTreeRegressor(RegressorMixin, BaseDecisionTree):
             Fitted estimator.
         """
         X, y, sample_weight, fit_kwargs = self._validate_and_preprocess_input(
-            X, y, sample_weight, reset=True, check_input=check_input
+            X,
+            y,
+            sample_weight,
+            reset=True,
+            check_input=check_input,
+            rank_encode=self.splitter == "best",
         )
         return self._fit_validated(X, y, sample_weight, **fit_kwargs)
 
