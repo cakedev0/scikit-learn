@@ -26,6 +26,7 @@ from sklearn.utils.parallel import (
     _CONTEXT_AWARE_WARNINGS,
     Parallel,
     _get_warning_filters,
+    _joblib_backend_is_set,
     _parallel_thread_map,
     _with_config_and_warning_filters,
     delayed,
@@ -360,3 +361,17 @@ def test_parallel_thread_map_warnings_settings() -> None:
 
     with pytest.raises(ConvergenceWarning):
         list(_parallel_thread_map(-1, lambda _: raise_warning(), range(2)))
+
+
+def test_joblib_backend_is_set():
+    """Only a backend set in a `parallel_config` context counts as set."""
+    assert not _joblib_backend_is_set()
+    with joblib.parallel_config(n_jobs=2):
+        assert not _joblib_backend_is_set()
+    with joblib.parallel_config(backend="threading"):
+        assert _joblib_backend_is_set()
+        with joblib.parallel_config(n_jobs=2):
+            assert _joblib_backend_is_set()
+    with joblib.parallel_backend("loky"):
+        assert _joblib_backend_is_set()
+    assert not _joblib_backend_is_set()
