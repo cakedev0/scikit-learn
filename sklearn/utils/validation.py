@@ -8,6 +8,7 @@ import operator
 import sys
 import warnings
 from collections.abc import Sequence
+from contextlib import nullcontext
 from functools import reduce, wraps
 from inspect import Parameter, isclass, signature
 
@@ -1082,9 +1083,19 @@ def check_array(
         # dtype to the function converts complex to real dtype,
         # thereby passing the test made in the lines following the scope
         # of warnings context manager.
-        with warnings.catch_warnings():
+        #
+        # A ComplexWarning needs a conversion from complex data: there is none
+        # without a target dtype or from real data. `catch_warnings` is
+        # skipped in these cases, the common ones, because it takes a lock
+        # shared by all threads, which is costly when many threads validate
+        # small inputs on free-threaded Python.
+        may_cast_complex = dtype is not None and getattr(
+            dtype_orig, "kind", None
+        ) not in ("b", "i", "u", "f")
+        with warnings.catch_warnings() if may_cast_complex else nullcontext():
             try:
-                warnings.simplefilter("error", ComplexWarning)
+                if may_cast_complex:
+                    warnings.simplefilter("error", ComplexWarning)
                 if dtype is not None and xp.isdtype(dtype, "integral"):
                     # Conversion float -> int should not contain NaN or
                     # inf (numpy#14412). We cannot use casting='safe' because
