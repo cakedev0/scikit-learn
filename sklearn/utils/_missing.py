@@ -37,6 +37,13 @@ def is_scalar_nan(x):
     >>> is_scalar_nan([np.nan])
     False
     """
+    # Concrete types first: `isinstance` with an ABC (`Real`) takes a lock on the
+    # caches of the ABC, which collapses when many threads call it at the same
+    # time on free-threaded Python (python/cpython#157526).
+    if isinstance(x, float):
+        return isnan(x)
+    if x is None or isinstance(x, (str, bytes, int)):
+        return False
     return isinstance(x, Real) and isnan(x)
 
 
