@@ -5,6 +5,8 @@ import re
 import sys
 import time
 import warnings
+from threading import current_thread
+from typing import Callable, Iterable
 
 import joblib
 import numpy as np
@@ -24,6 +26,7 @@ from sklearn.utils.parallel import (
     _CONTEXT_AWARE_WARNINGS,
     Parallel,
     _get_warning_filters,
+    _parallel_thread_map,
     _with_config_and_warning_filters,
     delayed,
 )
@@ -287,3 +290,73 @@ def test_delayed_gives_access_to_the_function_metadata():
 
     assert str(inspect.signature(delayed_function)) == "(a, b=1)"
     assert pickle.loads(pickle.dumps(task)).function is _function_with_metadata
+
+
+@pytest.mark.parametrize(
+    "func,arguments",
+    [
+        (lambda x: x + 1, [range(1000)]),
+        (lambda a, b: a + b, [range(1, 1001), range(2, 1002)]),
+    ],
+)
+@pytest.mark.parametrize("n_jobs", [None, 1, 2, -1])
+def test_parallel_thread_map_results(
+    func: Callable, arguments: list[Iterable], n_jobs: int | None
+) -> None:
+    """Test that `_parallel_thread_map()` gives the same results as `map()`."""
+    expected = list(map(func, *arguments))
+    actual = _parallel_thread_map(n_jobs, func, *arguments)
+    assert not isinstance(actual, list)
+    assert expected == list(actual)
+
+
+@pytest.mark.skipif(joblib.effective_n_jobs(-1) > 1, reason="Single core test")
+def test_parallel_thread_map_parallelism_single_core() -> None:
+    """Test that `_parallel_thread_map()` does not use parallelism when n_jobs == 1."""
+    idents = set()
+
+    def add_ident(_):
+        idents.add(current_thread().ident)
+
+    list(_parallel_thread_map(-1, add_ident, range(20)))
+
+    assert idents == {current_thread().ident}
+
+
+@pytest.mark.skipif(joblib.effective_n_jobs(-1) == 1, reason="Requires multiple cores")
+def test_parallel_thread_map_parallelism_multiple_cores() -> None:
+    """Test that `_parallel_thread_map()` uses parallelism when n_jobs > 1."""
+    idents = set()
+
+    def add_ident(_):
+        # Small delay to ensure jobs get spread across multiple threads:
+        time.sleep(0.001)
+        idents.add(current_thread().ident)
+
+    list(_parallel_thread_map(-1, add_ident, range(500)))
+
+    assert current_thread().ident not in idents
+    assert joblib.effective_n_jobs(-1) >= len(idents) > 1
+
+
+def test_parallel_thread_map_preserves_config() -> None:
+    """
+    The scikit-learn config is passed on to threads by
+    ``_parallel_thread_map()``.
+    """
+    with config_context(working_memory=123):
+        results = set(
+            _parallel_thread_map(-1, lambda _: get_working_memory(), range(100))
+        )
+
+    assert_array_equal(results, {123})
+
+
+def test_parallel_thread_map_warnings_settings() -> None:
+    """
+    Warning settings are propagated on to threads by ``_parallel_thread_map()``.
+    """
+    warnings.simplefilter("error", category=ConvergenceWarning)
+
+    with pytest.raises(ConvergenceWarning):
+        list(_parallel_thread_map(-1, lambda _: raise_warning(), range(2)))
