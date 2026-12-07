@@ -1,7 +1,7 @@
 # Authors: The scikit-learn developers
 # SPDX-License-Identifier: BSD-3-Clause
 
-from contextlib import suppress
+import sys
 from math import isnan
 from numbers import Real
 
@@ -47,6 +47,9 @@ def is_scalar_nan(x):
     return isinstance(x, Real) and isnan(x)
 
 
+_NO_PANDAS_NA = object()
+
+
 def is_pandas_na(x):
     """Test if x is pandas.NA.
 
@@ -65,9 +68,7 @@ def is_pandas_na(x):
     boolean
         True if `x` is `pandas.NA`, False otherwise.
     """
-    with suppress(ImportError):
-        from pandas import NA
-
-        return x is NA
-
-    return False
+    # Not an import statement: it takes locks shared by all threads each time
+    # it runs. If pandas isn't imported, `x` can't be `pandas.NA`.
+    pandas = sys.modules.get("pandas")
+    return pandas is not None and x is getattr(pandas, "NA", _NO_PANDAS_NA)

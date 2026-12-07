@@ -23,6 +23,7 @@ from sklearn.utils.fixes import SCIPY_VERSION_BELOW_1_12
 from sklearn.utils.validation import (
     _check_sample_weight,
     _is_arraylike_not_scalar,
+    _is_plain_pandas_df,
     _nw_is_into_dataframe,
     _nw_is_into_df_or_series,
     check_array,
@@ -280,13 +281,7 @@ def safe_indexing(X, indices, *, axis=0):
             f"Got {type(X)} instead with {ndim} dimension(s)."
         )
 
-    if (
-        axis == 1
-        and indices_dtype == "str"
-        and not (
-            _nw_is_into_df_or_series(X)
-        )
-    ):
+    if axis == 1 and indices_dtype == "str" and not (_nw_is_into_df_or_series(X)):
         raise ValueError(
             "Specifying the columns using strings is only supported for dataframes."
         )
@@ -378,7 +373,10 @@ def _get_column_indices(X, key):
     """
     key_dtype = _determine_key_type(key)
 
-    if _nw_is_into_dataframe(X):
+    if _is_plain_pandas_df(X):
+        n_columns = X.shape[1]
+        column_names = X.columns.tolist()
+    elif _nw_is_into_dataframe(X):
         # Note: narwhals raises DuplicateError if column names are not unique.
         df_nw = nw.from_native(X)
         n_columns = df_nw.shape[1]

@@ -1,7 +1,7 @@
 # Authors: The scikit-learn developers
 # SPDX-License-Identifier: BSD-3-Clause
 
-from contextlib import suppress
+import sys
 
 import numpy as np
 from scipy import sparse as sp
@@ -11,15 +11,16 @@ from sklearn.utils._param_validation import validate_params
 from sklearn.utils._sparse import _align_api_if_sparse
 from sklearn.utils.fixes import _object_dtype_isnan
 
+_NO_PANDAS_NA = object()
+
 
 def _get_dense_mask(X, value_to_mask):
-    with suppress(ImportError, AttributeError):
-        # We also suppress `AttributeError` because older versions of pandas do
-        # not have `NA`.
-        import pandas
-
-        if value_to_mask is pandas.NA:
-            return pandas.isna(X)
+    # Not an import statement: it takes locks shared by all threads each time
+    # it runs. If pandas isn't imported, `value_to_mask` can't be `pandas.NA`.
+    pandas = sys.modules.get("pandas")
+    # Older versions of pandas do not have `NA`.
+    if pandas is not None and value_to_mask is getattr(pandas, "NA", _NO_PANDAS_NA):
+        return pandas.isna(X)
 
     if is_scalar_nan(value_to_mask):
         if X.dtype.kind == "f":

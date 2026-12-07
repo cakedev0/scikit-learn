@@ -5,6 +5,7 @@
 
 import numbers
 import operator
+import sys
 import warnings
 from collections.abc import Sequence
 from functools import reduce, wraps
@@ -65,6 +66,20 @@ def _nw_kind(x):
 
 def _nw_is_into_dataframe(x):
     return _nw_kind(x)[0]
+
+
+def _is_plain_pandas_df(x):
+    """Whether `x` is a pandas DataFrame that can be used without narwhals.
+
+    `nw.from_native` relies on `inspect.getattr_static` too (see `_nw_kind`),
+    for each call. Code that runs for each validated input reads what it needs
+    from a pandas DataFrame directly instead.
+
+    DataFrames with duplicated column names are left to narwhals, which
+    rejects them.
+    """
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(x, pd.DataFrame) and x.columns.is_unique
 
 
 def _nw_is_into_df_or_series(x):
@@ -701,15 +716,48 @@ def _check_estimator_name(estimator):
     return None
 
 
+_PANDAS_NAMESPACE = None
+
+
+def _pandas_namespace():
+    """Return the pandas names used to validate dtypes, imported once.
+
+    An import statement in a function takes locks shared by all threads each
+    time it runs, even when the module is already imported. On free-threaded
+    Python, they collapse when many threads validate pandas inputs at the same
+    time, so the dtype checks below can't import what they need themselves.
+    """
+    global _PANDAS_NAMESPACE
+    if _PANDAS_NAMESPACE is None:
+        from types import SimpleNamespace
+
+        from pandas import SparseDtype, StringDtype
+        from pandas.api.types import (
+            is_bool_dtype,
+            is_extension_array_dtype,
+            is_float_dtype,
+            is_integer_dtype,
+        )
+
+        _PANDAS_NAMESPACE = SimpleNamespace(
+            SparseDtype=SparseDtype,
+            StringDtype=StringDtype,
+            is_bool_dtype=is_bool_dtype,
+            is_extension_array_dtype=is_extension_array_dtype,
+            is_float_dtype=is_float_dtype,
+            is_integer_dtype=is_integer_dtype,
+        )
+    return _PANDAS_NAMESPACE
+
+
 def _pandas_dtype_needs_early_conversion(pd_dtype):
     """Return True if pandas extension pd_dtype need to be converted early."""
-    # Check these early for pandas versions without extension dtypes
-    from pandas import SparseDtype
-    from pandas.api.types import (
-        is_bool_dtype,
-        is_float_dtype,
-        is_integer_dtype,
-    )
+    pd_ns = _pandas_namespace()
+    SparseDtype = pd_ns.SparseDtype
+    is_bool_dtype = pd_ns.is_bool_dtype
+    is_extension_array_dtype = pd_ns.is_extension_array_dtype
+    is_float_dtype = pd_ns.is_float_dtype
+    is_integer_dtype = pd_ns.is_integer_dtype
 
     if is_bool_dtype(pd_dtype):
         # bool and extension booleans need early conversion because __array__
@@ -718,11 +766,6 @@ def _pandas_dtype_needs_early_conversion(pd_dtype):
 
     if isinstance(pd_dtype, SparseDtype):
         # Sparse arrays will be converted later in `check_array`
-        return False
-
-    try:
-        from pandas.api.types import is_extension_array_dtype
-    except ImportError:
         return False
 
     if isinstance(pd_dtype, SparseDtype) or not is_extension_array_dtype(pd_dtype):
@@ -742,12 +785,10 @@ def _pandas_dtype_needs_early_conversion(pd_dtype):
 
 def _is_pandas_string_dtype(dtype):
     """Return True if dtype is a pandas StringDtype."""
-    try:
-        from pandas import StringDtype
-
-        return isinstance(dtype, StringDtype)
-    except ImportError:
+    if "pandas" not in sys.modules:
+        # `dtype` can't be a pandas dtype.
         return False
+    return isinstance(dtype, _pandas_namespace().StringDtype)
 
 
 def _is_extension_array_dtype(array):
@@ -907,41 +948,40 @@ def check_array(
     pandas_requires_conversion = False
     # track if we have a Series-like object to raise a better error message
     type_if_series = None
-    # For dataframes, use narwhals
-    # Only for dataframes: `array_df` isn't used for series, and `from_native`
-    # is costly when called from many threads (see `_nw_kind`).
-    if _nw_is_into_dataframe(array):
+    # For dataframes other than plain pandas ones, use narwhals. `array_df`
+    # isn't used for series.
+    df_pandas = None
+    if _is_plain_pandas_df(array):
+        df_pandas = array
+    elif _nw_is_into_dataframe(array):
         array_df = nw.from_native(array)
-    else:
-        array_df = None
+        if array_df.implementation.is_pandas() and len(array_df.shape) >= 2:
+            # Note that array may be a narwhals.DataFrame backed by a
+            # pandas.DataFrame.
+            df_pandas = array_df.to_native()
 
     # pandas.DataFrame may have sparse columns
     is_pandas_fully_sparse_df = False
-    if (
-        array_df is not None
-        and array_df.implementation.is_pandas()
-        and len(array_df.shape) >= 2
-    ):
+    if df_pandas is not None:
         # Throw warning if some columns are sparse. If all columns are sparse, then
         # array.sparse exists and sparsity will be preserved (later).
-        from pandas import SparseDtype
+        SparseDtype = _pandas_namespace().SparseDtype
 
         def is_pd_sparse(dtype):
             return isinstance(dtype, SparseDtype)
 
-        # Note that array may be a narwhals.DataFrame backed by a pandas.DataFrame.
-        array = df_pandas = array_df.to_native()
-        if hasattr(df_pandas, "sparse") and df_pandas.dtypes.apply(is_pd_sparse).all():
+        array = df_pandas
+        dtypes_orig = list(df_pandas.dtypes)
+        if hasattr(df_pandas, "sparse") and all(map(is_pd_sparse, dtypes_orig)):
             # All columns of the pandas.DataFrame are sparse. Note that the `sparse`
             # attribute is not a guaranteed detection for all sparse columns.
             is_pandas_fully_sparse_df = True
-        elif df_pandas.dtypes.apply(is_pd_sparse).any():
+        elif any(map(is_pd_sparse, dtypes_orig)):
             warnings.warn(
                 "pandas.DataFrame with sparse columns found."
                 "It will be converted to a dense numpy array."
             )
 
-        dtypes_orig = list(df_pandas.dtypes)
         pandas_requires_conversion = any(
             _pandas_dtype_needs_early_conversion(i) for i in dtypes_orig
         )
@@ -2376,7 +2416,9 @@ def _get_feature_names(X):
     feature_names = None
 
     # Extract feature names for supported data containers.
-    if _nw_is_into_dataframe(X):
+    if _is_plain_pandas_df(X):
+        feature_names = np.asarray(X.columns.tolist(), dtype=object)
+    elif _nw_is_into_dataframe(X):
         # Note: Narwhals API says that the .columns property ist a list of strings, but
         # this does not hold. If pandas has integer column names, .columns returns a
         # list of integers, see https://github.com/narwhals-dev/narwhals/issues/3571.
