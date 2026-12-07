@@ -364,11 +364,13 @@ def test_parallel_thread_map_warnings_settings() -> None:
 
 
 def test_joblib_backend_is_set():
-    """Only a backend set in a `parallel_config` context counts as set."""
+    """Only a backend other than threads, set in a context, counts as set."""
     assert not _joblib_backend_is_set()
     with joblib.parallel_config(n_jobs=2):
         assert not _joblib_backend_is_set()
     with joblib.parallel_config(backend="threading"):
+        assert not _joblib_backend_is_set()
+    with joblib.parallel_config(backend="loky"):
         assert _joblib_backend_is_set()
         with joblib.parallel_config(n_jobs=2):
             assert _joblib_backend_is_set()

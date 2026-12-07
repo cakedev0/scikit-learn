@@ -1586,7 +1586,12 @@ def test_fit_does_not_use_joblib_by_default(monkeypatch):
     clf.fit(X, y)
     assert n_parallel_calls == 0
 
+    # Threads are what the thread pool uses: nothing to respect.
     with joblib.parallel_config(backend="threading"):
+        clone(clf).fit(X, y)
+    assert n_parallel_calls == 0
+
+    with joblib.parallel_config(backend="loky"):
         clf_joblib = clone(clf).fit(X, y)
     assert n_parallel_calls == 1
     assert_array_equal(clf.predict(X), clf_joblib.predict(X))

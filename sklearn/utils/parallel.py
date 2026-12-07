@@ -359,16 +359,29 @@ def _parallel_thread_map(n_jobs, func, *iterables):
 
 
 def _joblib_backend_is_set():
-    """Whether a joblib backend is set by the active `parallel_config` context.
+    """Whether a joblib backend other than threads is set by `parallel_config`.
 
     Used to respect a backend explicitly chosen by the user (e.g. to run on a
-    cluster) when :func:`_parallel_thread_map` would otherwise be used.
+    cluster) when :func:`_parallel_thread_map` would otherwise be used. A
+    thread-based backend doesn't count: `_parallel_thread_map` uses threads
+    too, and takes its number of threads from the active backend.
     """
     # joblib has no public API for this: read the config of the active
     # `parallel_config` / `parallel_backend` context.
     default_config = joblib.parallel.default_parallel_config
     config = getattr(joblib.parallel._backend, "config", default_config)
-    return config["backend"] is not default_config["backend"]
+    backend = config["backend"]
+    if backend is default_config["backend"]:
+        return False
+    # Not `isinstance`: the backends derive from an abstract base class, and
+    # an `isinstance` check with one takes a lock shared by all threads.
+    return type(backend) not in _JOBLIB_THREAD_BACKENDS
+
+
+_JOBLIB_THREAD_BACKENDS = (
+    joblib.parallel.ThreadingBackend,
+    joblib.parallel.SequentialBackend,
+)
 
 
 def _get_threadpool_controller():
