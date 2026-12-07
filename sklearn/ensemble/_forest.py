@@ -905,10 +905,13 @@ class ForestClassifier(ClassifierMixin, BaseForest, metaclass=ABCMeta):
             for j in np.atleast_1d(self.n_classes_)
         ]
         lock = threading.Lock()
-        Parallel(n_jobs=n_jobs, verbose=self.verbose, require="sharedmem")(
-            delayed(_accumulate_prediction)(e.predict_proba, X, all_proba, lock)
-            for e in self.estimators_
-        )
+        # Always threads, as the trees write to shared arrays.
+        for _ in _parallel_thread_map(
+            n_jobs,
+            lambda e: _accumulate_prediction(e.predict_proba, X, all_proba, lock),
+            self.estimators_,
+        ):
+            pass
 
         for proba in all_proba:
             proba /= len(self.estimators_)
@@ -1027,10 +1030,13 @@ class ForestRegressor(RegressorMixin, BaseForest, metaclass=ABCMeta):
 
         # Parallel loop
         lock = threading.Lock()
-        Parallel(n_jobs=n_jobs, verbose=self.verbose, require="sharedmem")(
-            delayed(_accumulate_prediction)(e.predict, X, [y_hat], lock)
-            for e in self.estimators_
-        )
+        # Always threads, as the trees write to shared arrays.
+        for _ in _parallel_thread_map(
+            n_jobs,
+            lambda e: _accumulate_prediction(e.predict, X, [y_hat], lock),
+            self.estimators_,
+        ):
+            pass
 
         y_hat /= len(self.estimators_)
 
