@@ -97,6 +97,9 @@ def clone(estimator, *, safe=True):
     return _clone_parametrized(estimator, safe=safe)
 
 
+_IMMUTABLE_TYPES = (type(None), bool, int, float, str)
+
+
 def _clone_parametrized(estimator, *, safe=True):
     """Default implementation of clone. See :func:`sklearn.base.clone` for details."""
 
@@ -107,6 +110,11 @@ def _clone_parametrized(estimator, *, safe=True):
         return estimator_type([clone(e, safe=safe) for e in estimator])
     elif not hasattr(estimator, "get_params") or isinstance(estimator, type):
         if not safe:
+            if estimator_type in _IMMUTABLE_TYPES:
+                # `copy.deepcopy` returns these objects as they are too, but after
+                # a lookup in a set shared by all threads, which takes a lock on
+                # free-threaded Python.
+                return estimator
             return copy.deepcopy(estimator)
         else:
             if isinstance(estimator, type):
