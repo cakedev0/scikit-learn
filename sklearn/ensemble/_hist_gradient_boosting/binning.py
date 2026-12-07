@@ -305,8 +305,12 @@ class _BinMapper(TransformerMixin, BaseEstimator):
             ),
         )
 
+        # `delayed` is called once, not once per feature: it reads the
+        # attributes of the function, shared by all the threads fitting
+        # estimators, which takes a lock on it on free-threaded Python.
+        delayed_find_thresholds = delayed(_find_binning_thresholds)
         non_cat_thresholds = Parallel(n_jobs=n_threads, backend="threading")(
-            delayed(_find_binning_thresholds)(
+            delayed_find_thresholds(
                 X[:, f_idx], max_bins, sample_weight=sample_weight
             )
             for f_idx in range(n_features)
