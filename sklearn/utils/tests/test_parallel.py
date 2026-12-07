@@ -1,3 +1,4 @@
+import inspect
 import itertools
 import pickle
 import re
@@ -263,3 +264,26 @@ def test_filter_warning_propagates_no_side_effect_with_loky_backend():
             joblib.delayed(warnings.warn)("Convergence warning", ConvergenceWarning)
             for _ in range(10)
         )
+
+
+def _function_with_metadata(a, b=1):
+    """Docstring of the function."""
+    return a + b
+
+
+def test_delayed_gives_access_to_the_function_metadata():
+    # `delayed` and the task it creates don't copy the metadata of the
+    # function, but still give access to it.
+    delayed_function = delayed(_function_with_metadata)
+    task, args, kwargs = delayed_function(1, b=2)
+    assert (args, kwargs) == ((1,), {"b": 2})
+
+    for wrapper in (delayed_function, task):
+        assert wrapper.__wrapped__ is _function_with_metadata
+        assert wrapper.__name__ == "_function_with_metadata"
+        assert wrapper.__qualname__ == "_function_with_metadata"
+        assert wrapper.__defaults__ == (1,)
+        assert not hasattr(wrapper, "__not_an_attribute__")
+
+    assert str(inspect.signature(delayed_function)) == "(a, b=1)"
+    assert pickle.loads(pickle.dumps(task)).function is _function_with_metadata

@@ -44,9 +44,10 @@ def _get_warning_filters():
     return filters_func() if filters_func is not None else warnings.filters
 
 
-# Dunder attributes that `_FuncWrapper` takes from the function it wraps.
+# Dunder attributes that `_FunctionMetadata` takes from the wrapped function.
 _WRAPPER_ATTRIBUTES = frozenset(
-    functools.WRAPPER_ASSIGNMENTS + ("__annotations__", "__defaults__", "__kwdefaults__")
+    functools.WRAPPER_ASSIGNMENTS
+    + ("__annotations__", "__defaults__", "__kwdefaults__")
 ) - {"__module__", "__doc__"}
 
 
@@ -139,14 +140,46 @@ def delayed(function):
         keyword arguments.
     """
 
-    @functools.wraps(function)
-    def delayed_function(*args, **kwargs):
-        return _FuncWrapper(function), args, kwargs
-
-    return delayed_function
+    return _Delayed(function)
 
 
-class _FuncWrapper:
+class _FunctionMetadata:
+    """Give access to the metadata of the wrapped function, without copying it.
+
+    Stands for `functools.wraps`, which reads the attributes of the function.
+    The function is shared by all the threads that dispatch tasks, and reading
+    its attributes takes a lock on it on free-threaded Python: with many
+    threads, the dispatch collapses.
+    """
+
+    function = None
+
+    @property
+    def __wrapped__(self):
+        return self.function
+
+    def __getattr__(self, name):
+        function = self.__dict__.get("function")
+        if (
+            function is None
+            or name.startswith("__")
+            and name not in _WRAPPER_ATTRIBUTES
+        ):
+            raise AttributeError(name)
+        return getattr(function, name)
+
+
+class _Delayed(_FunctionMetadata):
+    """Capture the arguments of a function: see `delayed`."""
+
+    def __init__(self, function):
+        self.function = function
+
+    def __call__(self, *args, **kwargs):
+        return _FuncWrapper(self.function), args, kwargs
+
+
+class _FuncWrapper(_FunctionMetadata):
     """Load the global configuration before calling the function."""
 
     # Set by sklearn's Parallel. They stay None when the task is dispatched by
@@ -157,21 +190,6 @@ class _FuncWrapper:
 
     def __init__(self, function):
         self.function = function
-
-    @property
-    def __wrapped__(self):
-        return self.function
-
-    def __getattr__(self, name):
-        # The metadata of the wrapped function (`__name__`, `__qualname__`...)
-        # is looked up on demand. Copying it for each task with
-        # `functools.update_wrapper` reads the attributes of a function shared
-        # by all the threads that dispatch tasks, which takes a lock on it on
-        # free-threaded Python: with many threads, the dispatch collapses.
-        function = self.__dict__.get("function")
-        if function is None or name.startswith("__") and name not in _WRAPPER_ATTRIBUTES:
-            raise AttributeError(name)
-        return getattr(function, name)
 
     def with_config_and_warning_filters(self, config, warning_filters):
         self.config = config
