@@ -8,7 +8,6 @@ from itertools import compress, islice
 
 import narwhals.stable.v2 as nw
 import numpy as np
-from scipy.sparse import issparse
 
 from sklearn.utils._array_api import (
     _is_numpy_namespace,
@@ -18,6 +17,7 @@ from sklearn.utils._array_api import (
 )
 from sklearn.utils._dataframe import is_pyarrow_data
 from sklearn.utils._param_validation import Interval, validate_params
+from sklearn.utils._sparse import _issparse
 from sklearn.utils.extmath import _approximate_mode
 from sklearn.utils.fixes import SCIPY_VERSION_BELOW_1_12
 from sklearn.utils.validation import (
@@ -54,7 +54,7 @@ def _array_indexing(array, key, key_dtype, axis):
                 indices = xp.arange(array.shape[axis], device=device)
                 return xp.take(array, indices[key], axis=axis)
 
-    if issparse(array):
+    if _issparse(array):
         if key_dtype == "bool":
             key = np.asarray(key)
         elif SCIPY_VERSION_BELOW_1_12:
@@ -607,7 +607,7 @@ def resample(
         indices = random_state.permutation(indices)
 
     # convert sparse matrices to CSR for row-based indexing
-    arrays = [a.tocsr() if issparse(a) else a for a in arrays]
+    arrays = [a.tocsr() if _issparse(a) else a for a in arrays]
     resampled_arrays = [safe_indexing(a, indices) for a in arrays]
     if len(resampled_arrays) == 1:
         # syntactic sugar for the unit argument case

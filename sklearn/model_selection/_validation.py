@@ -39,6 +39,7 @@ from sklearn.utils._param_validation import (
     StrOptions,
     validate_params,
 )
+from sklearn.utils._sparse import _issparse
 from sklearn.utils.metadata_routing import (
     CALLBACK_METHODS,
     MetadataRouter,
@@ -1248,7 +1249,7 @@ def cross_val_predict(
     inv_test_indices = np.empty(len(test_indices), dtype=int)
     inv_test_indices[test_indices] = np.arange(len(test_indices))
 
-    if sp.issparse(predictions[0]):
+    if _issparse(predictions[0]):
         predictions = sp.vstack(predictions, format=predictions[0].format)
     elif encode and isinstance(predictions[0], list):
         # `predictions` is a list of method outputs from each fold.

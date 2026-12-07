@@ -8,7 +8,7 @@ from scipy import sparse as sp
 
 from sklearn.utils._missing import is_scalar_nan
 from sklearn.utils._param_validation import validate_params
-from sklearn.utils._sparse import _align_api_if_sparse
+from sklearn.utils._sparse import _align_api_if_sparse, _issparse
 from sklearn.utils.fixes import _object_dtype_isnan
 
 _NO_PANDAS_NA = object()
@@ -54,7 +54,7 @@ def _get_mask(X, value_to_mask):
     X_mask : {ndarray, sparse matrix} of shape (n_samples, n_features)
         Missing mask.
     """
-    if not sp.issparse(X):
+    if not _issparse(X):
         # For all cases apart of a sparse input where we need to reconstruct
         # a sparse output
         return _get_dense_mask(X, value_to_mask)

@@ -13,13 +13,13 @@ from functools import partial
 
 import numpy
 import scipy
-import scipy.sparse as sp
 
 from sklearn._config import config_context, get_config
 from sklearn.externals import array_api_compat
 from sklearn.externals import array_api_extra as xpx
 from sklearn.externals.array_api_compat import numpy as np_compat
 from sklearn.utils._dataframe import is_df_or_series
+from sklearn.utils._sparse import _issparse
 from sklearn.utils.fixes import parse_version
 
 # TODO: complete __all__
@@ -373,7 +373,7 @@ def _remove_non_arrays(*arrays, remove_none=True, remove_types=REMOVE_TYPES_DEFA
             continue
         if isinstance(array, remove_types):
             continue
-        if sp.issparse(array):
+        if _issparse(array):
             continue
         if is_df_or_series(array):
             continue
@@ -579,7 +579,7 @@ def move_to(*arrays, xp, device):
         # https://github.com/pytorch/pytorch/issues/181140
         device += ":0"
 
-    sparse_mask = [sp.issparse(array) for array in arrays]
+    sparse_mask = [_issparse(array) for array in arrays]
     none_mask = [array is None for array in arrays]
     if any(sparse_mask) and not _is_numpy_namespace(xp):
         raise TypeError(
@@ -1168,7 +1168,7 @@ def check_same_namespace(X, estimator, *, attribute, method):
         return
 
     if X_device is None:
-        type_name = "sparse array" if sp.issparse(X) else "array-like"
+        type_name = "sparse array" if _issparse(X) else "array-like"
         msg = (
             f"Array namespace used during fit ({a_xp.__name__}) "
             f"is not compatible with the {type_name} input passed to {method}. "
@@ -1238,7 +1238,7 @@ def _count_nonzero(X, axis=None, sample_weight=None, xp=None, device=None):
     from sklearn.utils.sparsefuncs import count_nonzero
 
     xp, _ = get_namespace(X, sample_weight, xp=xp)
-    if _is_numpy_namespace(xp) and sp.issparse(X):
+    if _is_numpy_namespace(xp) and _issparse(X):
         return count_nonzero(X, axis=axis, sample_weight=sample_weight)
 
     assert X.ndim == 2

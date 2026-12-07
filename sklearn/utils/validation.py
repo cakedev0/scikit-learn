@@ -15,7 +15,6 @@ from inspect import Parameter, isclass, signature
 import joblib
 import narwhals.stable.v2 as nw
 import numpy as np
-import scipy.sparse as sp
 from numpy.exceptions import ComplexWarning
 
 from sklearn import get_config as _get_config
@@ -33,6 +32,7 @@ from sklearn.utils._array_api import (
     move_to,
 )
 from sklearn.utils._isfinite import FiniteStatus, cy_isfinite
+from sklearn.utils._sparse import _issparse
 from sklearn.utils._tags import get_tags
 from sklearn.utils.fixes import _object_dtype_isnan, _preserve_dia_indices_dtype
 
@@ -267,7 +267,7 @@ def assert_all_finite(
     Test failed: Array contains non-finite values.
     """
     _assert_all_finite(
-        X.data if sp.issparse(X) else X,
+        X.data if _issparse(X) else X,
         allow_nan=allow_nan,
         estimator_name=estimator_name,
         input_name=input_name,
@@ -315,9 +315,7 @@ def as_float_array(X, *, copy=True, ensure_all_finite=True):
     >>> as_float_array(array)
     array([0., 0., 1., 2., 2.])
     """
-    if isinstance(X, np.matrix) or (
-        not isinstance(X, np.ndarray) and not sp.issparse(X)
-    ):
+    if isinstance(X, np.matrix) or (not isinstance(X, np.ndarray) and not _issparse(X)):
         return check_array(
             X,
             accept_sparse=["csr", "csc", "coo"],
@@ -326,7 +324,7 @@ def as_float_array(X, *, copy=True, ensure_all_finite=True):
             ensure_all_finite=ensure_all_finite,
             ensure_2d=False,
         )
-    elif sp.issparse(X) and X.dtype in [np.float32, np.float64]:
+    elif _issparse(X) and X.dtype in [np.float32, np.float64]:
         return X.copy() if copy else X
     elif X.dtype in [np.float32, np.float64]:  # is numpy array
         return X.copy("F" if X.flags["F_CONTIGUOUS"] else "C") if copy else X
@@ -340,7 +338,7 @@ def as_float_array(X, *, copy=True, ensure_all_finite=True):
 
 def _is_arraylike(x):
     """Returns whether the input is array-like."""
-    if sp.issparse(x):
+    if _issparse(x):
         return False
 
     return hasattr(x, "__len__") or hasattr(x, "shape") or hasattr(x, "__array__")
@@ -514,7 +512,7 @@ def _make_indexable(iterable):
     iterable : {list, dataframe, ndarray, sparse matrix} or None
         Object to be converted to an indexable iterable.
     """
-    if sp.issparse(iterable):
+    if _issparse(iterable):
         return iterable.tocsr()
     elif _nw_is_into_df_or_series(iterable):
         # Even if dataframe has __getitem__, semantics are quite different, examples:
@@ -1058,7 +1056,7 @@ def check_array(
         # DataFrame.sparse only supports `to_coo`
         array = df_pandas.sparse.to_coo()
 
-    if sp.issparse(array):
+    if _issparse(array):
         _ensure_no_complex_data(array)
         array = _ensure_sparse_format(
             array,
@@ -1210,9 +1208,9 @@ def check_array(
     if force_writeable:
         # By default, array.copy() creates a C-ordered copy. We set order=K to
         # preserve the order of the array.
-        copy_params = {"order": "K"} if not sp.issparse(array) else {}
+        copy_params = {"order": "K"} if not _issparse(array) else {}
 
-        array_data = array.data if sp.issparse(array) else array
+        array_data = array.data if _issparse(array) else array
         flags = getattr(array_data, "flags", None)
         if not getattr(flags, "writeable", True):
             # This situation can only happen when copy=False, the array is read-only and
@@ -1628,7 +1626,7 @@ def check_symmetric(array, *, tol=1e-10, raise_warning=True, raise_exception=Fal
             "array must be 2-dimensional and square. shape = {0}".format(array.shape)
         )
 
-    if sp.issparse(array):
+    if _issparse(array):
         diff = array - array.T
         # only csr, csc, and coo have `data` attribute
         if diff.format not in ["csr", "csc", "coo"]:
@@ -1648,7 +1646,7 @@ def check_symmetric(array, *, tol=1e-10, raise_warning=True, raise_exception=Fal
                 ),
                 stacklevel=2,
             )
-        if sp.issparse(array):
+        if _issparse(array):
             conversion = "to" + array.format
             array = getattr(0.5 * (array + array.T), conversion)()
         else:
@@ -1838,7 +1836,7 @@ def check_non_negative(X, whom):
     """
     xp, _ = get_namespace(X)
     # avoid X.min() on sparse matrix since it also sorts the indices
-    if sp.issparse(X):
+    if _issparse(X):
         if X.format in ["lil", "dok"]:
             X = X.tocsr()
         if X.data.size == 0:
@@ -2292,7 +2290,7 @@ def _allclose_dense_sparse(x, y, rtol=1e-7, atol=1e-9):
         more tolerant than the default for numpy.testing.assert_allclose, where
         atol=0.
     """
-    if sp.issparse(x) and sp.issparse(y):
+    if _issparse(x) and _issparse(y):
         x = x.tocsr()
         y = y.tocsr()
         x.sum_duplicates()
@@ -2302,7 +2300,7 @@ def _allclose_dense_sparse(x, y, rtol=1e-7, atol=1e-9):
             and np.array_equal(x.indptr, y.indptr)
             and np.allclose(x.data, y.data, rtol=rtol, atol=atol)
         )
-    elif not sp.issparse(x) and not sp.issparse(y):
+    elif not _issparse(x) and not _issparse(y):
         return np.allclose(x, y, rtol=rtol, atol=atol)
     raise ValueError(
         "Can only compare two sparse matrices, not a sparse matrix and an array"
@@ -2389,7 +2387,7 @@ def _check_method_params(X, params, indices=None):
             continue
 
         if (
-            not _is_arraylike(param_value) and not sp.issparse(param_value)
+            not _is_arraylike(param_value) and not _issparse(param_value)
         ) or _num_samples(param_value) != _num_samples(X):
             # Non-indexable pass-through (for now for backward-compatibility).
             # https://github.com/scikit-learn/scikit-learn/issues/15805
