@@ -42,7 +42,6 @@ from warnings import warn
 
 import numpy as np
 from scipy.sparse import hstack as sparse_hstack
-from scipy.sparse import issparse
 
 from sklearn.base import (
     ClassifierMixin,
@@ -71,6 +70,7 @@ from sklearn.utils import (
     compute_sample_weight,
 )
 from sklearn.utils._param_validation import Interval, RealNotInt, StrOptions
+from sklearn.utils._sparse import _issparse
 from sklearn.utils._tags import get_tags
 from sklearn.utils.multiclass import type_of_target
 from sklearn.utils.parallel import Parallel, delayed
@@ -510,7 +510,7 @@ class BaseForest(
             The OOB predictions.
         """
         # Prediction requires X to be in CSR format
-        if issparse(X):
+        if _issparse(X):
             X = X.tocsr()
 
         n_samples = y.shape[0]

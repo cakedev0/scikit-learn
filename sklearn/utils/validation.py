@@ -69,6 +69,21 @@ def _nw_is_into_dataframe(x):
     return _nw_kind(x)[0]
 
 
+def _is_integral(x):
+    """Same as `isinstance(x, numbers.Integral)`, cheaper for the usual types.
+
+    An `isinstance` check with an abstract base class takes a lock shared by
+    all threads: on free-threaded Python, it collapses when many threads
+    validate parameters at the same time, e.g. for each tree of a forest
+    (python/cpython#157526). The concrete types are checked first.
+    """
+    if isinstance(x, (int, np.integer)):
+        return True
+    if x is None or isinstance(x, (float, str, np.floating)):
+        return False
+    return isinstance(x, numbers.Integral)
+
+
 def _is_plain_pandas_df(x):
     """Whether `x` is a pandas DataFrame that can be used without narwhals.
 
@@ -417,7 +432,7 @@ def _num_samples(x):
             )
         # Check that shape is returning an integer or default to len
         # Dask dataframes may not return numeric shape[0] value
-        if isinstance(x.shape[0], numbers.Integral):
+        if _is_integral(x.shape[0]):
             return x.shape[0]
 
     if _nw_is_into_df_or_series(x):
@@ -1535,10 +1550,10 @@ def check_random_state(seed):
     """
     if seed is None or seed is np.random:
         return np.random.mtrand._rand
-    if isinstance(seed, numbers.Integral):
-        return np.random.RandomState(seed)
     if isinstance(seed, np.random.RandomState):
         return seed
+    if _is_integral(seed):
+        return np.random.RandomState(seed)
     raise ValueError(
         f"{seed!r} cannot be used to seed a numpy.random.RandomState instance"
     )
