@@ -6,10 +6,10 @@ usage.
 # SPDX-License-Identifier: BSD-3-Clause
 
 import functools
+import itertools
 import sys
 import threading
 import warnings
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 
 import joblib
@@ -322,40 +322,80 @@ def _parallel_thread_map(n_jobs, func, *iterables):
     -------
     results : Iterable
         Results of calling `func(*values)` for each set of values from the input
-        iterables. You must iterate over all values to ensure the scheduled tasks
-        all ran.
+        iterables. With ``n_jobs == 1`` the calls are made lazily: iterate over all
+        values to ensure they all ran.
     """
     n_jobs = joblib.effective_n_jobs(n_jobs)
     if n_jobs == 1:
         # Run sequentially:
         return map(func, *iterables)
 
-    # Create pool here, so it copies contextvars:
+    tasks = list(zip(*iterables))
+    n_threads = min(n_jobs, len(tasks))
+    if n_threads <= 1:
+        return itertools.starmap(func, tasks)
+
+    # Plain threads rather than `ThreadPoolExecutor`: its `submit` takes a lock
+    # shared by all the executors of the process for each task, which makes
+    # concurrent calls of this function wait for each other on free-threaded
+    # Python.
     config = get_config()
-    executor = ThreadPoolExecutor(n_jobs, initializer=lambda: set_config(**config))
+    results = [None] * len(tasks)
+    errors = []
+    remaining = iter(enumerate(tasks))
+    remaining_lock = threading.Lock()
+
     # Local import: sklearn.utils.fixes imports this module.
     from sklearn.utils.fixes import _is_gil_enabled
 
-    if _is_gil_enabled():
-        # ThreadPoolExecutor starts its threads lazily, one per submitted task:
-        # with the GIL, each start would wait for the GIL held by the threads
-        # already running tasks. Start them all first, keeping them busy until
-        # then so that none is reused instead of starting a new one.
-        # Not without the GIL: threads started lazily are each placed on an
-        # idle CPU, while idle threads all woken at once by the submitted
-        # tasks are crowded onto a few CPUs by the OS scheduler.
-        all_started = threading.Barrier(n_jobs + 1)
-        for _ in range(n_jobs):
-            executor.submit(all_started.wait)
-        all_started.wait()
+    # With the GIL, starting a thread waits for the GIL held by the threads
+    # already running tasks: no thread runs a task before all are started.
+    # Not without the GIL: threads that run as soon as they start are each
+    # placed on an idle CPU, while threads all woken at once are crowded onto a
+    # few CPUs by the OS scheduler.
+    all_started = threading.Barrier(n_threads) if _is_gil_enabled() else None
 
-    # Since we might return a generator above, we also want to return a
-    # generator in this code path.
-    def gen():
-        with executor:
-            yield from executor.map(func, *iterables)
+    def run_tasks(in_new_thread):
+        try:
+            if in_new_thread:
+                set_config(**config)
+            if all_started is not None:
+                all_started.wait()
+            while not errors:
+                with remaining_lock:
+                    index, task = next(remaining, (None, None))
+                if index is None:
+                    break
+                results[index] = func(*task)
+        except BaseException as error:
+            errors.append(error)
+            if all_started is not None:
+                all_started.abort()
 
-    return gen()
+    threads = [
+        threading.Thread(target=run_tasks, args=(True,)) for _ in range(n_threads - 1)
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+    except BaseException as error:
+        # The barrier would otherwise wait for the threads that did not start.
+        errors.append(error)
+        if all_started is not None:
+            all_started.abort()
+    # The calling thread takes its share of the tasks instead of waiting.
+    run_tasks(False)
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join()
+    if errors:
+        real_errors = [
+            error
+            for error in errors
+            if not isinstance(error, threading.BrokenBarrierError)
+        ]
+        raise (real_errors or errors)[0]
+    return iter(results)
 
 
 def _joblib_backend_is_set():

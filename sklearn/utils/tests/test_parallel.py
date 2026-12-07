@@ -336,8 +336,20 @@ def test_parallel_thread_map_parallelism_multiple_cores() -> None:
 
     list(_parallel_thread_map(-1, add_ident, range(500)))
 
-    assert current_thread().ident not in idents
     assert joblib.effective_n_jobs(-1) >= len(idents) > 1
+
+
+@pytest.mark.parametrize("n_jobs", [1, 2, 4])
+def test_parallel_thread_map_raises_the_error_of_a_task(n_jobs) -> None:
+    """An exception raised by a call is raised in the calling thread."""
+
+    def fail_on_7(i):
+        if i == 7:
+            raise ValueError("task 7 failed")
+        return i
+
+    with pytest.raises(ValueError, match="task 7 failed"):
+        list(_parallel_thread_map(n_jobs, fail_on_7, range(50)))
 
 
 def test_parallel_thread_map_preserves_config() -> None:
