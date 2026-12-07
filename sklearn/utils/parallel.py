@@ -9,7 +9,6 @@ import functools
 import sys
 import warnings
 from contextlib import contextmanager, nullcontext
-from functools import update_wrapper
 
 import joblib
 import threadpoolctl
@@ -43,6 +42,12 @@ def _get_warning_filters():
     # https://docs.python.org/3.14/whatsnew/3.14.html#concurrent-safe-warnings-control
     filters_func = getattr(warnings, "_get_filters", None)
     return filters_func() if filters_func is not None else warnings.filters
+
+
+# Dunder attributes that `_FuncWrapper` takes from the function it wraps.
+_WRAPPER_ATTRIBUTES = frozenset(
+    functools.WRAPPER_ASSIGNMENTS + ("__annotations__", "__defaults__", "__kwdefaults__")
+) - {"__module__", "__doc__"}
 
 
 def _with_config_and_warning_filters(delayed_func, config, warning_filters):
@@ -152,7 +157,21 @@ class _FuncWrapper:
 
     def __init__(self, function):
         self.function = function
-        update_wrapper(self, self.function)
+
+    @property
+    def __wrapped__(self):
+        return self.function
+
+    def __getattr__(self, name):
+        # The metadata of the wrapped function (`__name__`, `__qualname__`...)
+        # is looked up on demand. Copying it for each task with
+        # `functools.update_wrapper` reads the attributes of a function shared
+        # by all the threads that dispatch tasks, which takes a lock on it on
+        # free-threaded Python: with many threads, the dispatch collapses.
+        function = self.__dict__.get("function")
+        if function is None or name.startswith("__") and name not in _WRAPPER_ATTRIBUTES:
+            raise AttributeError(name)
+        return getattr(function, name)
 
     def with_config_and_warning_filters(self, config, warning_filters):
         self.config = config

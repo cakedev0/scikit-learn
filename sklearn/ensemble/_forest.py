@@ -421,12 +421,16 @@ class BaseForest(
             # that case. However, for joblib 0.12+ we respect any
             # parallel_backend contexts set at a higher level,
             # since correctness does not rely on using threads.
+            # `delayed` is called once, not once per tree: it reads the
+            # attributes of the function, shared by all the threads fitting
+            # forests, which takes a lock on it on free-threaded Python.
+            delayed_build_trees = delayed(_parallel_build_trees)
             trees = Parallel(
                 n_jobs=self.n_jobs,
                 verbose=self.verbose,
                 prefer="threads",
             )(
-                delayed(_parallel_build_trees)(
+                delayed_build_trees(
                     t,
                     self.bootstrap,
                     X,
@@ -892,8 +896,10 @@ class ForestClassifier(ClassifierMixin, BaseForest, metaclass=ABCMeta):
             for j in np.atleast_1d(self.n_classes_)
         ]
         lock = threading.Lock()
+        # Called once, not once per tree: see `fit`.
+        delayed_accumulate = delayed(_accumulate_prediction)
         Parallel(n_jobs=n_jobs, verbose=self.verbose, require="sharedmem")(
-            delayed(_accumulate_prediction)(e.predict_proba, X, all_proba, lock)
+            delayed_accumulate(e.predict_proba, X, all_proba, lock)
             for e in self.estimators_
         )
 
@@ -1014,8 +1020,10 @@ class ForestRegressor(RegressorMixin, BaseForest, metaclass=ABCMeta):
 
         # Parallel loop
         lock = threading.Lock()
+        # Called once, not once per tree: see `fit`.
+        delayed_accumulate = delayed(_accumulate_prediction)
         Parallel(n_jobs=n_jobs, verbose=self.verbose, require="sharedmem")(
-            delayed(_accumulate_prediction)(e.predict, X, [y_hat], lock)
+            delayed_accumulate(e.predict, X, [y_hat], lock)
             for e in self.estimators_
         )
 
