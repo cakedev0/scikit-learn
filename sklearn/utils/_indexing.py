@@ -23,6 +23,8 @@ from sklearn.utils.fixes import SCIPY_VERSION_BELOW_1_12
 from sklearn.utils.validation import (
     _check_sample_weight,
     _is_arraylike_not_scalar,
+    _nw_is_into_dataframe,
+    _nw_is_into_df_or_series,
     check_array,
     check_consistent_length,
     check_random_state,
@@ -282,7 +284,7 @@ def safe_indexing(X, indices, *, axis=0):
         axis == 1
         and indices_dtype == "str"
         and not (
-            nw.dependencies.is_into_dataframe(X) or nw.dependencies.is_into_series(X)
+            _nw_is_into_df_or_series(X)
         )
     ):
         raise ValueError(
@@ -297,7 +299,7 @@ def safe_indexing(X, indices, *, axis=0):
         # 3) Should also work with _narwhals_indexing, but
         #    test_safe_indexing_pandas_no_settingwithcopy_warning does not pass.
         return _pandas_indexing(X, indices, indices_dtype, axis=axis)
-    elif nw.dependencies.is_into_dataframe(X) or nw.dependencies.is_into_series(X):
+    elif _nw_is_into_df_or_series(X):
         return _narwhals_indexing(X, indices, indices_dtype, axis=axis)
     elif is_pyarrow_data(X):
         # Narwhals Series are backed by ChunkedArray, not Array.
@@ -376,7 +378,7 @@ def _get_column_indices(X, key):
     """
     key_dtype = _determine_key_type(key)
 
-    if nw.dependencies.is_into_dataframe(X):
+    if _nw_is_into_dataframe(X):
         # Note: narwhals raises DuplicateError if column names are not unique.
         df_nw = nw.from_native(X)
         n_columns = df_nw.shape[1]

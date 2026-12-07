@@ -37,8 +37,38 @@ from sklearn.utils.fixes import _object_dtype_isnan, _preserve_dia_indices_dtype
 FLOAT_DTYPES = (np.float64, np.float32, np.float16)
 
 
+# Whether the objects of a type are dataframes and series for narwhals:
+# {type: (is_into_dataframe, is_into_series)}. Types are never removed, there
+# are only a few of them in a process.
+_NW_KIND_OF_TYPE = {}
+
+
+def _nw_kind(x):
+    """Return `(is_into_dataframe(x), is_into_series(x))`, computed once per type.
+
+    The checks of narwhals rely on `inspect.getattr_static`, which takes locks
+    shared by all threads: on free-threaded Python, they collapse when many
+    threads validate dataframes at the same time (python/cpython#158901). What
+    they return only depends on the type of `x`.
+    """
+    x_type = type(x)
+    try:
+        return _NW_KIND_OF_TYPE[x_type]
+    except KeyError:
+        kind = (
+            bool(nw.dependencies.is_into_dataframe(x)),
+            bool(nw.dependencies.is_into_series(x)),
+        )
+        _NW_KIND_OF_TYPE[x_type] = kind
+        return kind
+
+
+def _nw_is_into_dataframe(x):
+    return _nw_kind(x)[0]
+
+
 def _nw_is_into_df_or_series(x):
-    return nw.dependencies.is_into_dataframe(x) or nw.dependencies.is_into_series(x)
+    return any(_nw_kind(x))
 
 
 # This function is not used anymore at this moment in the code base but we keep it in
@@ -878,8 +908,10 @@ def check_array(
     # track if we have a Series-like object to raise a better error message
     type_if_series = None
     # For dataframes, use narwhals
-    if _nw_is_into_df_or_series(array):
-        array_df = nw.from_native(array, allow_series=True)
+    # Only for dataframes: `array_df` isn't used for series, and `from_native`
+    # is costly when called from many threads (see `_nw_kind`).
+    if _nw_is_into_dataframe(array):
+        array_df = nw.from_native(array)
     else:
         array_df = None
 
@@ -2344,7 +2376,7 @@ def _get_feature_names(X):
     feature_names = None
 
     # Extract feature names for supported data containers.
-    if nw.dependencies.is_into_dataframe(X):
+    if _nw_is_into_dataframe(X):
         # Note: Narwhals API says that the .columns property ist a list of strings, but
         # this does not hold. If pandas has integer column names, .columns returns a
         # list of integers, see https://github.com/narwhals-dev/narwhals/issues/3571.
@@ -2490,7 +2522,7 @@ def _check_categorical_features(X, categorical_features):
     """
     # NumPy arrays aren't dataframes: skip narwhals, whose checks are costly
     # when called from many threads (e.g. for each tree of a forest).
-    if not isinstance(X, np.ndarray) and nw.dependencies.is_into_dataframe(X):
+    if not isinstance(X, np.ndarray) and _nw_is_into_dataframe(X):
         X = nw.from_native(X)
         dtypes = X.schema.dtypes()
         X_is_dataframe = True

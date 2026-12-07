@@ -12,7 +12,6 @@ from functools import partial
 from itertools import chain
 from numbers import Integral, Real
 
-import narwhals.stable.v2 as nw
 import numpy as np
 from scipy import sparse
 
@@ -46,6 +45,7 @@ from sklearn.utils.validation import (
     _check_n_features,
     _get_feature_names,
     _num_samples,
+    _nw_is_into_dataframe,
     check_array,
     check_is_fitted,
     validate_data,
@@ -741,7 +741,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
         ]
         for Xs, name in zip(result, names):
             if not (
-                getattr(Xs, "ndim", 0) == 2 or nw.dependencies.is_into_dataframe(Xs)
+                getattr(Xs, "ndim", 0) == 2 or _nw_is_into_dataframe(Xs)
             ):
                 raise ValueError(
                     f"The output of the '{name}' transformer should be 2D (numpy "
@@ -1038,7 +1038,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
         # were not present in fit time, and the order of the columns doesn't
         # matter.
         fit_dataframe_and_transform_dataframe = hasattr(self, "feature_names_in_") and (
-            nw.dependencies.is_into_dataframe(X)
+            _nw_is_into_dataframe(X)
         )
 
         n_samples = _num_samples(X)
@@ -1263,7 +1263,7 @@ def _check_X(X):
     """Use check_array only when necessary, e.g. on lists and other non-array-likes."""
     if (
         (hasattr(X, "__array__") and hasattr(X, "shape"))
-        or nw.dependencies.is_into_dataframe(X)
+        or _nw_is_into_dataframe(X)
         or sparse.issparse(X)
     ):
         return X
