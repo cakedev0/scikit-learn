@@ -21,6 +21,7 @@ from sklearn.preprocessing._csr_polynomial_expansion import (
     _calc_total_nnz,
     _csr_polynomial_expansion,
 )
+from sklearn.preprocessing._spline_scatter import _scatter_nonzero_splines
 from sklearn.utils import _align_api_if_sparse, check_array
 from sklearn.utils._array_api import (
     _is_numpy_namespace,
@@ -982,6 +983,51 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         self.n_features_out_ = n_out - n_features * (1 - self.include_bias)
         return self
 
+    def _evaluate_splines(self, spl, x):
+        """Evaluate all the splines of a feature, with extrapolation.
+
+        Parameters
+        ----------
+        spl : BSpline
+            The splines of the feature.
+
+        x : ndarray of shape (n_samples,), dtype=np.float64
+            The values of the feature. Missing values are encoded as zeros.
+
+        Returns
+        -------
+        XBS_feature : ndarray of shape (n_samples, n_splines)
+        """
+        degree = self.degree
+        xmin, xmax = spl.t[degree], spl.t[-degree - 1]
+        if self.extrapolation in ("constant", "linear"):
+            # Clipped values get the splines' values at the boundaries.
+            XBS_feature = spl(np.clip(x, xmin, xmax))
+            # Only the first and last n_ends splines are continued beyond the
+            # boundaries. With distinct knots, they are the only ones with a
+            # non-zero value or slope there. With knots repeated at a boundary
+            # (e.g. quantile knots), other splines can be non-zero with very
+            # steep slopes: they are set to zero.
+            if self.extrapolation == "constant":
+                n_ends = max(degree, 1)
+            else:
+                n_ends = degree + 1 if degree <= 1 else degree
+            below, above = x < xmin, x > xmax
+            XBS_feature[below, n_ends:] = 0
+            XBS_feature[above, :-n_ends] = 0
+            if self.extrapolation == "linear":
+                XBS_feature[below, :n_ends] += np.outer(
+                    x[below] - xmin, spl(xmin, nu=1)[:n_ends]
+                )
+                XBS_feature[above, -n_ends:] += np.outer(
+                    x[above] - xmax, spl(xmax, nu=1)[-n_ends:]
+                )
+        else:
+            XBS_feature = spl(x)
+
+        XBS_feature[np.isnan(x)] = 0
+        return XBS_feature
+
     def transform(self, X):
         """Transform each feature data to B-splines.
 
@@ -1012,6 +1058,7 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         n_cols = n_splines - 1 + self.include_bias
         degree = self.degree
         dtype = X.dtype if X.dtype in FLOAT_DTYPES else np.float64
+        clamp = self.extrapolation in ("constant", "linear")
 
         if self.sparse_output:
             output_list = []
@@ -1033,41 +1080,44 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
             # F-ordered float64, a copy of one column otherwise.
             x = np.ascontiguousarray(X[:, feature_idx], dtype=np.float64)
             xmin, xmax = spl.t[degree], spl.t[-degree - 1]
-            if self.extrapolation == "error" and np.any((x < xmin) | (x > xmax)):
+            out_of_range = (x < xmin) | (x > xmax)
+            if self.extrapolation == "error" and out_of_range.any():
                 raise ValueError("X contains values beyond the limits of the knots.")
-            if self.extrapolation in ("constant", "linear"):
-                # Clipped values get the splines' values at the boundaries.
-                XBS_feature = spl(np.clip(x, xmin, xmax))
-                # Only the first and last n_ends splines are continued beyond the
-                # boundaries. With distinct knots, they are the only ones with a
-                # non-zero value or slope there. With knots repeated at a boundary
-                # (e.g. quantile knots), other splines can be non-zero with very
-                # steep slopes: they are set to zero.
-                if self.extrapolation == "constant":
-                    n_ends = max(degree, 1)
-                else:
-                    n_ends = degree + 1 if degree <= 1 else degree
-                below, above = x < xmin, x > xmax
-                XBS_feature[below, n_ends:] = 0
-                XBS_feature[above, :-n_ends] = 0
-                if self.extrapolation == "linear":
-                    XBS_feature[below, :n_ends] += np.outer(
-                        x[below] - xmin, spl(xmin, nu=1)[:n_ends]
-                    )
-                    XBS_feature[above, -n_ends:] += np.outer(
-                        x[above] - xmax, spl(xmax, nu=1)[-n_ends:]
-                    )
-            else:
-                XBS_feature = spl(x)
 
-            XBS_feature[np.isnan(x)] = 0
-            XBS_feature = XBS_feature[:, :n_cols]
             if self.sparse_output:
+                XBS_feature = self._evaluate_splines(spl, x)[:, :n_cols]
                 output_list.append(
                     sparse.csr_array(XBS_feature.astype(dtype, copy=False))
                 )
-            else:
-                XBS[:, feature_idx * n_cols : (feature_idx + 1) * n_cols] = XBS_feature
+                continue
+
+            XBS_feature = XBS[:, feature_idx * n_cols : (feature_idx + 1) * n_cols]
+            if np.any(spl.t[1:] < spl.t[:-1]):
+                # BSpline.design_matrix rejects knots that aren't sorted, which
+                # happens with periodic splines on repeated knots, because of
+                # float rounding.
+                XBS_feature[:] = self._evaluate_splines(spl, x)[:, :n_cols]
+                continue
+
+            # BSpline.design_matrix only computes the degree + 1 non-zero splines
+            # of each sample. It rejects missing values and, without
+            # extrapolation, out-of-range values: these samples are evaluated at
+            # xmin and overwritten afterwards.
+            missing = np.isnan(x)
+            x_eval = np.clip(x, xmin, xmax) if clamp else x
+            x_eval = np.where(missing, xmin, x_eval)
+            design_matrix = BSpline.design_matrix(
+                x_eval, spl.t, degree, spl.extrapolate
+            )
+            data = design_matrix.data.reshape(n_samples, degree + 1)
+            data[missing] = 0
+            offsets = np.ascontiguousarray(
+                design_matrix.indices[:: degree + 1], dtype=np.intp
+            )
+            _scatter_nonzero_splines(XBS_feature, data, offsets, n_splines)
+            if clamp and out_of_range.any():
+                (rows,) = out_of_range.nonzero()
+                XBS_feature[rows] = self._evaluate_splines(spl, x[rows])[:, :n_cols]
 
         if self.sparse_output:
             XBS = sparse.hstack(output_list, format="csr")

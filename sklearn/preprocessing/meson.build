@@ -11,3 +11,10 @@ py.extension_module(
   subdir: 'sklearn/preprocessing',
   install: true
 )
+
+py.extension_module(
+  '_spline_scatter',
+  [cython_gen.process('_spline_scatter.pyx'), utils_cython_tree],
+  subdir: 'sklearn/preprocessing',
+  install: true
+)
