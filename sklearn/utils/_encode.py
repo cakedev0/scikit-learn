@@ -244,6 +244,9 @@ def _unique_pandas(values, *, return_inverse, return_counts):
         # `np.nan` (e.g. pandas StringDtype keeps it as `pd.NA`), but the
         # rest of the codebase (`is_scalar_nan`-based checks) expects
         # `np.nan` specifically.
+        if not uniques.flags.writeable:
+            # `to_numpy` can return a read-only view of the data of the Index
+            uniques = uniques.copy()
         uniques[-1] = np.nan
 
     ret = (uniques,)
