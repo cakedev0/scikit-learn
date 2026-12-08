@@ -188,7 +188,13 @@ class BaseDecisionTree(
         return self.tree_.n_leaves
 
     def _fit_validated(
-        self, X, y, sample_weight, missing_values_in_feature_mask, categorical_counts
+        self,
+        X,
+        y,
+        sample_weight,
+        missing_values_in_feature_mask,
+        categorical_counts,
+        random_state=None,
     ):
         """Build the tree from validated X, with categorical features encoded.
 
@@ -213,8 +219,13 @@ class BaseDecisionTree(
         categorical_counts : ndarray of shape (n_features,)
             Number of categories of each categorical feature, -1 for numerical
             features.
+
+        random_state : RandomState instance, default=None
+            Instance to draw from, already seeded from `self.random_state`. If
+            None, it is created from `self.random_state`.
         """
-        random_state = check_random_state(self.random_state)
+        if random_state is None:
+            random_state = check_random_state(self.random_state)
         is_categorical = categorical_counts >= 0
         has_categorical = bool(np.any(is_categorical))
         self.is_categorical_ = is_categorical if has_categorical else None

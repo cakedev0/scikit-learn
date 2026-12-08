@@ -96,6 +96,26 @@ __all__ = [
 
 MAX_INT = np.iinfo(np.int32).max
 
+_thread_local = threading.local()
+
+
+def _thread_random_state(seed):
+    """Return the RandomState instance of the current thread, seeded with `seed`.
+
+    It gives the same stream as `np.random.RandomState(seed)`. Seeding an
+    existing instance is ~30 times faster than creating one, and creating one
+    takes a lock shared by all threads on free-threaded Python (NumPy checks
+    the seed against an abstract base class).
+
+    The instance is only valid until the next call from the same thread.
+    """
+    random_state = getattr(_thread_local, "random_state", None)
+    if random_state is None:
+        random_state = _thread_local.random_state = np.random.RandomState(seed)
+    else:
+        random_state.seed(seed)
+    return random_state
+
 
 def _generate_sample_indices(
     random_state, n_samples, n_samples_bootstrap, sample_weight
@@ -155,7 +175,10 @@ def _parallel_build_trees(
     if bootstrap:
         n_samples = X.shape[0]
         indices = _generate_sample_indices(
-            tree.random_state, n_samples, n_samples_bootstrap, sample_weight
+            _thread_random_state(tree.random_state),
+            n_samples,
+            n_samples_bootstrap,
+            sample_weight,
         )
         # Simulate row-wise sampling by passing counts as sample_weight in trees.
         sample_weight_tree = np.bincount(indices, minlength=n_samples)
@@ -165,9 +188,16 @@ def _parallel_build_trees(
             )
             sample_weight_tree = sample_weight_tree * expanded_class_weight
 
-        tree._fit_validated(X, y, sample_weight_tree, **fit_kwargs)
     else:
-        tree._fit_validated(X, y, sample_weight, **fit_kwargs)
+        sample_weight_tree = sample_weight
+
+    tree._fit_validated(
+        X,
+        y,
+        sample_weight_tree,
+        random_state=_thread_random_state(tree.random_state),
+        **fit_kwargs,
+    )
 
     return tree
 
