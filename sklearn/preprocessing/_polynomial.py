@@ -21,16 +21,20 @@ from sklearn.preprocessing._csr_polynomial_expansion import (
     _calc_total_nnz,
     _csr_polynomial_expansion,
 )
+from sklearn.preprocessing._spline_fast import (
+    _spline_transform_dense,
+    _spline_transform_sparse,
+)
 from sklearn.utils import _align_api_if_sparse, check_array
 from sklearn.utils._array_api import (
     _is_numpy_namespace,
     get_namespace_and_device,
     supported_float_dtypes,
 )
+from sklearn.utils._openmp_helpers import _openmp_effective_n_threads
 from sklearn.utils._param_validation import Interval, StrOptions
 from sklearn.utils.stats import _weighted_percentile
 from sklearn.utils.validation import (
-    FLOAT_DTYPES,
     _check_feature_names_in,
     _check_sample_weight,
     check_is_fitted,
@@ -640,8 +644,8 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         i.e. a column of ones. It acts as an intercept term in a linear models.
 
     order : {'C', 'F'}, default='C'
-        Order of output array in the dense case. `'F'` order is faster to compute, but
-        may slow down subsequent estimators.
+        Order of output array in the dense case. `'F'` order is slower to compute,
+        and may slow down subsequent estimators.
 
     handle_missing : {'error', 'zeros'}, default='error'
         Specifies the way missing values are handled.
@@ -961,11 +965,6 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         else:
             extrapolate = self.extrapolation == "continue"
 
-        n_unique_knots = np.fromiter(
-            [len(np.unique(knots[:, i])) for i in range(n_features)], dtype=int
-        )
-        self._unique_knot_mask = n_unique_knots == 1
-
         # scipy's BSpline replaces a non-contiguous `t` with a contiguous copy
         # on first evaluation, which would make `transform` mutate `bsplines_`.
         # https://github.com/scipy/scipy/issues/26600
@@ -1004,75 +1003,77 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
             reset=False,
             accept_sparse=False,
             ensure_2d=True,
+            dtype=[np.float64, np.float32],
             ensure_all_finite="allow-nan" if self.handle_missing == "zeros" else True,
         )
         n_samples, n_features = X.shape
+        dtype = X.dtype
         n_splines = self.bsplines_[0].c.shape[1]
-        # The last spline of each feature is dropped when include_bias=False.
-        n_cols = n_splines - 1 + self.include_bias
         degree = self.degree
-        dtype = X.dtype if X.dtype in FLOAT_DTYPES else np.float64
+        knots = np.stack([spl.t for spl in self.bsplines_])
+        n_basis = knots.shape[1] - degree - 1
+        xmin, xmax = knots[:, degree], knots[:, n_basis]
 
-        if self.sparse_output:
-            output_list = []
-        else:
-            XBS = np.zeros(
-                (n_samples, n_features * n_cols), dtype=dtype, order=self.order
-            )
-
-        for feature_idx, spl in enumerate(self.bsplines_):
-            if self._unique_knot_mask[feature_idx]:
-                # Constant features are encoded as zeros.
-                if self.sparse_output:
-                    output_list.append(
-                        sparse.csr_array((n_samples, n_cols), dtype=dtype)
-                    )
-                continue
-
-            # BSpline needs a contiguous float64 array: this is a view when X is
-            # F-ordered float64, a copy of one column otherwise.
-            x = np.ascontiguousarray(X[:, feature_idx], dtype=np.float64)
-            xmin, xmax = spl.t[degree], spl.t[-degree - 1]
-            if self.extrapolation == "error" and np.any((x < xmin) | (x > xmax)):
+        if self.extrapolation == "error":
+            # NaN values compare as False. Constant features are always encoded
+            # as zeros, hence never out of bounds.
+            if np.any(((X < xmin) | (X > xmax)) & (xmin < xmax)):
                 raise ValueError("X contains values beyond the limits of the knots.")
-            if self.extrapolation in ("constant", "linear"):
-                # Clipped values get the splines' values at the boundaries.
-                XBS_feature = spl(np.clip(x, xmin, xmax))
-                # Only the first and last n_ends splines are continued beyond the
-                # boundaries. With distinct knots, they are the only ones with a
-                # non-zero value or slope there. With knots repeated at a boundary
-                # (e.g. quantile knots), other splines can be non-zero with very
-                # steep slopes: they are set to zero.
-                if self.extrapolation == "constant":
-                    n_ends = max(degree, 1)
-                else:
-                    n_ends = degree + 1 if degree <= 1 else degree
-                below, above = x < xmin, x > xmax
-                XBS_feature[below, n_ends:] = 0
-                XBS_feature[above, :-n_ends] = 0
-                if self.extrapolation == "linear":
-                    XBS_feature[below, :n_ends] += np.outer(
-                        x[below] - xmin, spl(xmin, nu=1)[:n_ends]
-                    )
-                    XBS_feature[above, -n_ends:] += np.outer(
-                        x[above] - xmax, spl(xmax, nu=1)[-n_ends:]
-                    )
-            else:
-                XBS_feature = spl(x)
+        elif self.extrapolation == "periodic":
+            # Map X to [xmin, xmax] in float64. Constant features get NaN values,
+            # encoded as zeros like any value of a constant feature.
+            X = X - xmin
+            with np.errstate(divide="ignore", invalid="ignore"):
+                X %= xmax - xmin
+            X += xmin
 
-            XBS_feature[np.isnan(x)] = 0
-            XBS_feature = XBS_feature[:, :n_cols]
-            if self.sparse_output:
-                output_list.append(
-                    sparse.csr_array(XBS_feature.astype(dtype, copy=False))
-                )
-            else:
-                XBS[:, feature_idx * n_cols : (feature_idx + 1) * n_cols] = XBS_feature
+        # Only the first and last n_ends splines are continued beyond the
+        # boundaries, with these slopes. See `_nonzero_basis` for details.
+        if self.extrapolation == "linear":
+            n_ends = degree + 1 if degree <= 1 else degree
+        else:
+            n_ends = max(degree, 1)
+        slopes_lo = np.zeros((n_features, n_basis))
+        slopes_hi = np.zeros((n_features, n_basis))
+        if self.extrapolation == "linear":
+            for feature_idx, spl in enumerate(self.bsplines_):
+                slopes_lo[feature_idx] = spl(xmin[feature_idx], nu=1)
+                slopes_hi[feature_idx] = spl(xmax[feature_idx], nu=1)
 
+        kernel_args = dict(
+            X=X,
+            knots=knots,
+            slopes_lo=slopes_lo,
+            slopes_hi=slopes_hi,
+            degree=degree,
+            n_splines=n_splines,
+            include_bias=self.include_bias,
+            clamp=self.extrapolation in ("constant", "linear"),
+            n_ends=n_ends,
+            n_threads=_openmp_effective_n_threads(),
+        )
         if self.sparse_output:
-            XBS = sparse.hstack(output_list, format="csr")
+            nnz_per_row = n_features * (degree + 1)
+            data = np.empty((n_samples, nnz_per_row), dtype=dtype)
+            indices = np.empty((n_samples, nnz_per_row), dtype=np.int32)
+            _spline_transform_sparse(data=data, indices=indices, **kernel_args)
+            XBS = sparse.csr_array(
+                (
+                    data.ravel(),
+                    indices.ravel(),
+                    np.arange(0, data.size + 1, nnz_per_row),
+                ),
+                shape=(n_samples, self.n_features_out_),
+            )
+            # Periodic splines can wrap around onto the same column, and missing
+            # values and dropped splines are written as explicit zeros.
+            XBS.sum_duplicates()
+            XBS.eliminate_zeros()
+            return _align_api_if_sparse(XBS)
 
-        return _align_api_if_sparse(XBS)
+        XBS = np.zeros((n_samples, self.n_features_out_), dtype=dtype, order=self.order)
+        _spline_transform_dense(out=XBS, **kernel_args)
+        return XBS
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()

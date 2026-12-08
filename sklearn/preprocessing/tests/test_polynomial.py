@@ -556,7 +556,10 @@ def test_spline_transformer_preserves_dtype(dtype, sparse_output):
 
 @pytest.mark.parametrize("degree", [2, 3])
 @pytest.mark.parametrize("extrapolation", ["constant", "linear"])
-def test_spline_transformer_repeated_boundary_knots(degree, extrapolation):
+@pytest.mark.parametrize("sparse_output", [False, True])
+def test_spline_transformer_repeated_boundary_knots(
+    degree, extrapolation, sparse_output
+):
     """Check the extrapolation below knots repeated at the lower boundary.
 
     Only the first `degree` splines are extrapolated, as with distinct knots,
@@ -564,12 +567,18 @@ def test_spline_transformer_repeated_boundary_knots(degree, extrapolation):
     """
     X = np.r_[np.zeros(60), np.linspace(0.1, 1, 40)].reshape(-1, 1)
     splt = SplineTransformer(
-        degree=degree, knots="quantile", n_knots=6, extrapolation=extrapolation
+        degree=degree,
+        knots="quantile",
+        n_knots=6,
+        extrapolation=extrapolation,
+        sparse_output=sparse_output,
     ).fit(X)
     knots = splt.bsplines_[0].t
     assert knots[degree] == knots[degree + 1]
 
     X_trans = splt.transform([[-1.0], [-100.0]])
+    if sparse_output:
+        X_trans = X_trans.toarray()
     assert_allclose(X_trans[:, degree:], 0)
 
 
