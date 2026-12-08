@@ -27,6 +27,7 @@ from sklearn.linear_model._linear_loss import (
 )
 from sklearn.utils.fixes import _get_additional_lbfgs_options_dict
 from sklearn.utils.optimize import _check_optimize_result
+from sklearn.utils.parallel import _threadpool_controller_decorator
 
 
 def min_norm_subgradient(alpha, gradient, coef, linear_loss):
@@ -1397,6 +1398,9 @@ class NewtonCDSolver(NewtonSolver):
             )
             raise ConvergenceWarning(msg)
 
+    # The coordinate descent loops make one small BLAS level 1 call over n_samples per
+    # coordinate update. A threaded BLAS only adds overhead for them.
+    @_threadpool_controller_decorator(limits=1, user_api="blas")
     def inner_solve(self, X, y, sample_weight):
         n_samples, n_features = X.shape
         if not self.linear_loss.base_loss.is_multiclass:
