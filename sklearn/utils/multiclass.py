@@ -8,9 +8,9 @@ from collections.abc import Sequence
 from itertools import chain
 
 import numpy as np
-from scipy.sparse import issparse
 
 from sklearn.utils._array_api import _is_numpy_namespace, get_namespace
+from sklearn.utils._sparse import _issparse
 from sklearn.utils._unique import attach_unique, cached_unique
 from sklearn.utils.validation import _assert_all_finite, _num_samples, check_array
 
@@ -183,7 +183,7 @@ def is_multilabel(y):
     if not (hasattr(y, "shape") and y.ndim == 2 and y.shape[1] > 1):
         return False
 
-    if issparse(y):
+    if _issparse(y):
         if y.format in ("dok", "lil"):
             y = y.tocsr()
         labels = xp.unique_values(y.data)
@@ -329,7 +329,7 @@ def type_of_target(y, input_name="", raise_unknown=False):
             return "unknown"
 
     valid = (
-        (isinstance(y, Sequence) or issparse(y) or hasattr(y, "__array__"))
+        (isinstance(y, Sequence) or _issparse(y) or hasattr(y, "__array__"))
         and not isinstance(y, str)
     ) or is_array_api_compliant
 
@@ -352,7 +352,7 @@ def type_of_target(y, input_name="", raise_unknown=False):
         ensure_min_samples=0,
         ensure_min_features=0,
     )
-    if not issparse(y):
+    if not _issparse(y):
         try:
             y = check_array(y, dtype=None, **check_y_kwargs)
         except ValueError as e:
@@ -362,7 +362,7 @@ def type_of_target(y, input_name="", raise_unknown=False):
             y = check_array(y, dtype=object, **check_y_kwargs)
 
     try:
-        first_row_or_val = y[[0], :] if issparse(y) else y[0]
+        first_row_or_val = y[[0], :] if _issparse(y) else y[0]
         # labels in bytes format
         if isinstance(first_row_or_val, bytes):
             raise TypeError(
@@ -396,7 +396,7 @@ def type_of_target(y, input_name="", raise_unknown=False):
             return "binary"  # []
         # 2-D empty array: [[]]
         return _raise_or_return()
-    if not issparse(y) and y.dtype == object and not isinstance(y.flat[0], str):
+    if not _issparse(y) and y.dtype == object and not isinstance(y.flat[0], str):
         # [obj_1] and not ["label_1"]
         return _raise_or_return()
 
@@ -409,7 +409,7 @@ def type_of_target(y, input_name="", raise_unknown=False):
     # Check float and contains non-integer float values
     if xp.isdtype(y.dtype, "real floating"):
         # [.1, .2, 3] or [[.1, .2, 3]] or [[1., .2]] and not [1., 2., 3.]
-        data = y.data if issparse(y) else y
+        data = y.data if _issparse(y) else y
         integral_data = xp.astype(data, xp.int64)
         # conversion back to the original float dtype of y is required to
         # satisfy array-api-strict which does not allow a comparison between
@@ -419,7 +419,7 @@ def type_of_target(y, input_name="", raise_unknown=False):
             return "continuous" + suffix
 
     # Check multiclass
-    if issparse(first_row_or_val):
+    if _issparse(first_row_or_val):
         first_row_or_val = first_row_or_val.data
     if cached_unique(y).shape[0] > 2 or (y.ndim == 2 and len(first_row_or_val) > 1):
         # [1, 2, 3] or [[1., 2., 3]] or [[1, 2]]
@@ -493,7 +493,7 @@ def class_distribution(y, sample_weight=None):
     if sample_weight is not None:
         sample_weight = np.asarray(sample_weight)
 
-    if issparse(y):
+    if _issparse(y):
         y = y.tocsc()
         y_nnz = np.diff(y.indptr)
 

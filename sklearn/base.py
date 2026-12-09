@@ -97,6 +97,9 @@ def clone(estimator, *, safe=True):
     return _clone_parametrized(estimator, safe=safe)
 
 
+_IMMUTABLE_TYPES = (type(None), bool, int, float, str)
+
+
 def _clone_parametrized(estimator, *, safe=True):
     """Default implementation of clone. See :func:`sklearn.base.clone` for details."""
 
@@ -107,6 +110,11 @@ def _clone_parametrized(estimator, *, safe=True):
         return estimator_type([clone(e, safe=safe) for e in estimator])
     elif not hasattr(estimator, "get_params") or isinstance(estimator, type):
         if not safe:
+            if estimator_type in _IMMUTABLE_TYPES:
+                # `copy.deepcopy` returns these objects as they are too, but after
+                # a lookup in a set shared by all threads, which takes a lock on
+                # free-threaded Python.
+                return estimator
             return copy.deepcopy(estimator)
         else:
             if isinstance(estimator, type):
@@ -160,6 +168,11 @@ def _clone_parametrized(estimator, *, safe=True):
             estimator._sklearn_output_config
         )
     return new_object
+
+
+# {estimator class: (its `__init__`, its parameter names)}, filled by
+# `BaseEstimator._get_param_names`. Classes are never removed.
+_PARAM_NAMES_OF_CLASS = {}
 
 
 class BaseEstimator(ReprHTMLMixin, _HTMLDocumentationLinkMixin, _MetadataRequester):
@@ -224,6 +237,15 @@ class BaseEstimator(ReprHTMLMixin, _HTMLDocumentationLinkMixin, _MetadataRequest
             # No explicit constructor to introspect
             return []
 
+        # The names only depend on the constructor: they are computed once
+        # for each. `inspect.signature` is costly, more so when many threads
+        # call it for the same constructor on free-threaded Python, and
+        # `clone`, `get_params` and `set_params` all need the names (e.g. for
+        # each tree of a forest).
+        cached = _PARAM_NAMES_OF_CLASS.get(cls)
+        if cached is not None and cached[0] is init:
+            return list(cached[1])
+
         # introspect the constructor arguments to find the model parameters
         # to represent
         init_signature = inspect.signature(init)
@@ -243,7 +265,9 @@ class BaseEstimator(ReprHTMLMixin, _HTMLDocumentationLinkMixin, _MetadataRequest
                     " follow this convention." % (cls, init_signature)
                 )
         # Extract and sort argument names excluding 'self'
-        return sorted([p.name for p in parameters])
+        param_names = sorted([p.name for p in parameters])
+        _PARAM_NAMES_OF_CLASS[cls] = (init, tuple(param_names))
+        return param_names
 
     def get_params(self, deep=True):
         """

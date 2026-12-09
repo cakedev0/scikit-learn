@@ -5,15 +5,16 @@
 
 import numbers
 import operator
+import sys
 import warnings
 from collections.abc import Sequence
+from contextlib import nullcontext
 from functools import reduce, wraps
 from inspect import Parameter, isclass, signature
 
 import joblib
 import narwhals.stable.v2 as nw
 import numpy as np
-import scipy.sparse as sp
 from numpy.exceptions import ComplexWarning
 
 from sklearn import get_config as _get_config
@@ -31,14 +32,74 @@ from sklearn.utils._array_api import (
     move_to,
 )
 from sklearn.utils._isfinite import FiniteStatus, cy_isfinite
+from sklearn.utils._sparse import _issparse
 from sklearn.utils._tags import get_tags
 from sklearn.utils.fixes import _object_dtype_isnan, _preserve_dia_indices_dtype
 
 FLOAT_DTYPES = (np.float64, np.float32, np.float16)
 
 
+# Whether the objects of a type are dataframes and series for narwhals:
+# {type: (is_into_dataframe, is_into_series)}. Types are never removed, there
+# are only a few of them in a process.
+_NW_KIND_OF_TYPE = {}
+
+
+def _nw_kind(x):
+    """Return `(is_into_dataframe(x), is_into_series(x))`, computed once per type.
+
+    The checks of narwhals rely on `inspect.getattr_static`, which takes locks
+    shared by all threads: on free-threaded Python, they collapse when many
+    threads validate dataframes at the same time (python/cpython#158901). What
+    they return only depends on the type of `x`.
+    """
+    x_type = type(x)
+    try:
+        return _NW_KIND_OF_TYPE[x_type]
+    except KeyError:
+        kind = (
+            bool(nw.dependencies.is_into_dataframe(x)),
+            bool(nw.dependencies.is_into_series(x)),
+        )
+        _NW_KIND_OF_TYPE[x_type] = kind
+        return kind
+
+
+def _nw_is_into_dataframe(x):
+    return _nw_kind(x)[0]
+
+
+def _is_integral(x):
+    """Same as `isinstance(x, numbers.Integral)`, cheaper for the usual types.
+
+    An `isinstance` check with an abstract base class takes a lock shared by
+    all threads: on free-threaded Python, it collapses when many threads
+    validate parameters at the same time, e.g. for each tree of a forest
+    (python/cpython#157526). The concrete types are checked first.
+    """
+    if isinstance(x, (int, np.integer)):
+        return True
+    if x is None or isinstance(x, (float, str, np.floating)):
+        return False
+    return isinstance(x, numbers.Integral)
+
+
+def _is_plain_pandas_df(x):
+    """Whether `x` is a pandas DataFrame that can be used without narwhals.
+
+    `nw.from_native` relies on `inspect.getattr_static` too (see `_nw_kind`),
+    for each call. Code that runs for each validated input reads what it needs
+    from a pandas DataFrame directly instead.
+
+    DataFrames with duplicated column names are left to narwhals, which
+    rejects them.
+    """
+    pd = sys.modules.get("pandas")
+    return pd is not None and isinstance(x, pd.DataFrame) and x.columns.is_unique
+
+
 def _nw_is_into_df_or_series(x):
-    return nw.dependencies.is_into_dataframe(x) or nw.dependencies.is_into_series(x)
+    return any(_nw_kind(x))
 
 
 # This function is not used anymore at this moment in the code base but we keep it in
@@ -221,7 +282,7 @@ def assert_all_finite(
     Test failed: Array contains non-finite values.
     """
     _assert_all_finite(
-        X.data if sp.issparse(X) else X,
+        X.data if _issparse(X) else X,
         allow_nan=allow_nan,
         estimator_name=estimator_name,
         input_name=input_name,
@@ -269,9 +330,7 @@ def as_float_array(X, *, copy=True, ensure_all_finite=True):
     >>> as_float_array(array)
     array([0., 0., 1., 2., 2.])
     """
-    if isinstance(X, np.matrix) or (
-        not isinstance(X, np.ndarray) and not sp.issparse(X)
-    ):
+    if isinstance(X, np.matrix) or (not isinstance(X, np.ndarray) and not _issparse(X)):
         return check_array(
             X,
             accept_sparse=["csr", "csc", "coo"],
@@ -280,7 +339,7 @@ def as_float_array(X, *, copy=True, ensure_all_finite=True):
             ensure_all_finite=ensure_all_finite,
             ensure_2d=False,
         )
-    elif sp.issparse(X) and X.dtype in [np.float32, np.float64]:
+    elif _issparse(X) and X.dtype in [np.float32, np.float64]:
         return X.copy() if copy else X
     elif X.dtype in [np.float32, np.float64]:  # is numpy array
         return X.copy("F" if X.flags["F_CONTIGUOUS"] else "C") if copy else X
@@ -294,7 +353,7 @@ def as_float_array(X, *, copy=True, ensure_all_finite=True):
 
 def _is_arraylike(x):
     """Returns whether the input is array-like."""
-    if sp.issparse(x):
+    if _issparse(x):
         return False
 
     return hasattr(x, "__len__") or hasattr(x, "shape") or hasattr(x, "__array__")
@@ -373,7 +432,7 @@ def _num_samples(x):
             )
         # Check that shape is returning an integer or default to len
         # Dask dataframes may not return numeric shape[0] value
-        if isinstance(x.shape[0], numbers.Integral):
+        if _is_integral(x.shape[0]):
             return x.shape[0]
 
     if _nw_is_into_df_or_series(x):
@@ -468,7 +527,7 @@ def _make_indexable(iterable):
     iterable : {list, dataframe, ndarray, sparse matrix} or None
         Object to be converted to an indexable iterable.
     """
-    if sp.issparse(iterable):
+    if _issparse(iterable):
         return iterable.tocsr()
     elif _nw_is_into_df_or_series(iterable):
         # Even if dataframe has __getitem__, semantics are quite different, examples:
@@ -671,15 +730,48 @@ def _check_estimator_name(estimator):
     return None
 
 
+_PANDAS_NAMESPACE = None
+
+
+def _pandas_namespace():
+    """Return the pandas names used to validate dtypes, imported once.
+
+    An import statement in a function takes locks shared by all threads each
+    time it runs, even when the module is already imported. On free-threaded
+    Python, they collapse when many threads validate pandas inputs at the same
+    time, so the dtype checks below can't import what they need themselves.
+    """
+    global _PANDAS_NAMESPACE
+    if _PANDAS_NAMESPACE is None:
+        from types import SimpleNamespace
+
+        from pandas import SparseDtype, StringDtype
+        from pandas.api.types import (
+            is_bool_dtype,
+            is_extension_array_dtype,
+            is_float_dtype,
+            is_integer_dtype,
+        )
+
+        _PANDAS_NAMESPACE = SimpleNamespace(
+            SparseDtype=SparseDtype,
+            StringDtype=StringDtype,
+            is_bool_dtype=is_bool_dtype,
+            is_extension_array_dtype=is_extension_array_dtype,
+            is_float_dtype=is_float_dtype,
+            is_integer_dtype=is_integer_dtype,
+        )
+    return _PANDAS_NAMESPACE
+
+
 def _pandas_dtype_needs_early_conversion(pd_dtype):
     """Return True if pandas extension pd_dtype need to be converted early."""
-    # Check these early for pandas versions without extension dtypes
-    from pandas import SparseDtype
-    from pandas.api.types import (
-        is_bool_dtype,
-        is_float_dtype,
-        is_integer_dtype,
-    )
+    pd_ns = _pandas_namespace()
+    SparseDtype = pd_ns.SparseDtype
+    is_bool_dtype = pd_ns.is_bool_dtype
+    is_extension_array_dtype = pd_ns.is_extension_array_dtype
+    is_float_dtype = pd_ns.is_float_dtype
+    is_integer_dtype = pd_ns.is_integer_dtype
 
     if is_bool_dtype(pd_dtype):
         # bool and extension booleans need early conversion because __array__
@@ -688,11 +780,6 @@ def _pandas_dtype_needs_early_conversion(pd_dtype):
 
     if isinstance(pd_dtype, SparseDtype):
         # Sparse arrays will be converted later in `check_array`
-        return False
-
-    try:
-        from pandas.api.types import is_extension_array_dtype
-    except ImportError:
         return False
 
     if isinstance(pd_dtype, SparseDtype) or not is_extension_array_dtype(pd_dtype):
@@ -712,12 +799,10 @@ def _pandas_dtype_needs_early_conversion(pd_dtype):
 
 def _is_pandas_string_dtype(dtype):
     """Return True if dtype is a pandas StringDtype."""
-    try:
-        from pandas import StringDtype
-
-        return isinstance(dtype, StringDtype)
-    except ImportError:
+    if "pandas" not in sys.modules:
+        # `dtype` can't be a pandas dtype.
         return False
+    return isinstance(dtype, _pandas_namespace().StringDtype)
 
 
 def _is_extension_array_dtype(array):
@@ -877,39 +962,40 @@ def check_array(
     pandas_requires_conversion = False
     # track if we have a Series-like object to raise a better error message
     type_if_series = None
-    # For dataframes, use narwhals
-    if _nw_is_into_df_or_series(array):
-        array_df = nw.from_native(array, allow_series=True)
-    else:
-        array_df = None
+    # For dataframes other than plain pandas ones, use narwhals. `array_df`
+    # isn't used for series.
+    df_pandas = None
+    if _is_plain_pandas_df(array):
+        df_pandas = array
+    elif _nw_is_into_dataframe(array):
+        array_df = nw.from_native(array)
+        if array_df.implementation.is_pandas() and len(array_df.shape) >= 2:
+            # Note that array may be a narwhals.DataFrame backed by a
+            # pandas.DataFrame.
+            df_pandas = array_df.to_native()
 
     # pandas.DataFrame may have sparse columns
     is_pandas_fully_sparse_df = False
-    if (
-        array_df is not None
-        and array_df.implementation.is_pandas()
-        and len(array_df.shape) >= 2
-    ):
+    if df_pandas is not None:
         # Throw warning if some columns are sparse. If all columns are sparse, then
         # array.sparse exists and sparsity will be preserved (later).
-        from pandas import SparseDtype
+        SparseDtype = _pandas_namespace().SparseDtype
 
         def is_pd_sparse(dtype):
             return isinstance(dtype, SparseDtype)
 
-        # Note that array may be a narwhals.DataFrame backed by a pandas.DataFrame.
-        array = df_pandas = array_df.to_native()
-        if hasattr(df_pandas, "sparse") and df_pandas.dtypes.apply(is_pd_sparse).all():
+        array = df_pandas
+        dtypes_orig = list(df_pandas.dtypes)
+        if hasattr(df_pandas, "sparse") and all(map(is_pd_sparse, dtypes_orig)):
             # All columns of the pandas.DataFrame are sparse. Note that the `sparse`
             # attribute is not a guaranteed detection for all sparse columns.
             is_pandas_fully_sparse_df = True
-        elif df_pandas.dtypes.apply(is_pd_sparse).any():
+        elif any(map(is_pd_sparse, dtypes_orig)):
             warnings.warn(
                 "pandas.DataFrame with sparse columns found."
                 "It will be converted to a dense numpy array."
             )
 
-        dtypes_orig = list(df_pandas.dtypes)
         pandas_requires_conversion = any(
             _pandas_dtype_needs_early_conversion(i) for i in dtypes_orig
         )
@@ -985,7 +1071,7 @@ def check_array(
         # DataFrame.sparse only supports `to_coo`
         array = df_pandas.sparse.to_coo()
 
-    if sp.issparse(array):
+    if _issparse(array):
         _ensure_no_complex_data(array)
         array = _ensure_sparse_format(
             array,
@@ -1010,9 +1096,19 @@ def check_array(
         # dtype to the function converts complex to real dtype,
         # thereby passing the test made in the lines following the scope
         # of warnings context manager.
-        with warnings.catch_warnings():
+        #
+        # A ComplexWarning needs a conversion from complex data: there is none
+        # without a target dtype or from real data. `catch_warnings` is
+        # skipped in these cases, the common ones, because it takes a lock
+        # shared by all threads, which is costly when many threads validate
+        # small inputs on free-threaded Python.
+        may_cast_complex = dtype is not None and getattr(
+            dtype_orig, "kind", None
+        ) not in ("b", "i", "u", "f")
+        with warnings.catch_warnings() if may_cast_complex else nullcontext():
             try:
-                warnings.simplefilter("error", ComplexWarning)
+                if may_cast_complex:
+                    warnings.simplefilter("error", ComplexWarning)
                 if dtype is not None and xp.isdtype(dtype, "integral"):
                     # Conversion float -> int should not contain NaN or
                     # inf (numpy#14412). We cannot use casting='safe' because
@@ -1127,9 +1223,9 @@ def check_array(
     if force_writeable:
         # By default, array.copy() creates a C-ordered copy. We set order=K to
         # preserve the order of the array.
-        copy_params = {"order": "K"} if not sp.issparse(array) else {}
+        copy_params = {"order": "K"} if not _issparse(array) else {}
 
-        array_data = array.data if sp.issparse(array) else array
+        array_data = array.data if _issparse(array) else array
         flags = getattr(array_data, "flags", None)
         if not getattr(flags, "writeable", True):
             # This situation can only happen when copy=False, the array is read-only and
@@ -1454,10 +1550,10 @@ def check_random_state(seed):
     """
     if seed is None or seed is np.random:
         return np.random.mtrand._rand
-    if isinstance(seed, numbers.Integral):
-        return np.random.RandomState(seed)
     if isinstance(seed, np.random.RandomState):
         return seed
+    if _is_integral(seed):
+        return np.random.RandomState(seed)
     raise ValueError(
         f"{seed!r} cannot be used to seed a numpy.random.RandomState instance"
     )
@@ -1545,7 +1641,7 @@ def check_symmetric(array, *, tol=1e-10, raise_warning=True, raise_exception=Fal
             "array must be 2-dimensional and square. shape = {0}".format(array.shape)
         )
 
-    if sp.issparse(array):
+    if _issparse(array):
         diff = array - array.T
         # only csr, csc, and coo have `data` attribute
         if diff.format not in ["csr", "csc", "coo"]:
@@ -1565,7 +1661,7 @@ def check_symmetric(array, *, tol=1e-10, raise_warning=True, raise_exception=Fal
                 ),
                 stacklevel=2,
             )
-        if sp.issparse(array):
+        if _issparse(array):
             conversion = "to" + array.format
             array = getattr(0.5 * (array + array.T), conversion)()
         else:
@@ -1755,7 +1851,7 @@ def check_non_negative(X, whom):
     """
     xp, _ = get_namespace(X)
     # avoid X.min() on sparse matrix since it also sorts the indices
-    if sp.issparse(X):
+    if _issparse(X):
         if X.format in ["lil", "dok"]:
             X = X.tocsr()
         if X.data.size == 0:
@@ -2209,7 +2305,7 @@ def _allclose_dense_sparse(x, y, rtol=1e-7, atol=1e-9):
         more tolerant than the default for numpy.testing.assert_allclose, where
         atol=0.
     """
-    if sp.issparse(x) and sp.issparse(y):
+    if _issparse(x) and _issparse(y):
         x = x.tocsr()
         y = y.tocsr()
         x.sum_duplicates()
@@ -2219,7 +2315,7 @@ def _allclose_dense_sparse(x, y, rtol=1e-7, atol=1e-9):
             and np.array_equal(x.indptr, y.indptr)
             and np.allclose(x.data, y.data, rtol=rtol, atol=atol)
         )
-    elif not sp.issparse(x) and not sp.issparse(y):
+    elif not _issparse(x) and not _issparse(y):
         return np.allclose(x, y, rtol=rtol, atol=atol)
     raise ValueError(
         "Can only compare two sparse matrices, not a sparse matrix and an array"
@@ -2306,7 +2402,7 @@ def _check_method_params(X, params, indices=None):
             continue
 
         if (
-            not _is_arraylike(param_value) and not sp.issparse(param_value)
+            not _is_arraylike(param_value) and not _issparse(param_value)
         ) or _num_samples(param_value) != _num_samples(X):
             # Non-indexable pass-through (for now for backward-compatibility).
             # https://github.com/scikit-learn/scikit-learn/issues/15805
@@ -2344,7 +2440,9 @@ def _get_feature_names(X):
     feature_names = None
 
     # Extract feature names for supported data containers.
-    if nw.dependencies.is_into_dataframe(X):
+    if _is_plain_pandas_df(X):
+        feature_names = np.asarray(X.columns.tolist(), dtype=object)
+    elif _nw_is_into_dataframe(X):
         # Note: Narwhals API says that the .columns property ist a list of strings, but
         # this does not hold. If pandas has integer column names, .columns returns a
         # list of integers, see https://github.com/narwhals-dev/narwhals/issues/3571.
@@ -2488,7 +2586,9 @@ def _check_categorical_features(X, categorical_features):
         Indicates whether a feature is categorical. If no feature is
         categorical, this is None.
     """
-    if nw.dependencies.is_into_dataframe(X):
+    # NumPy arrays aren't dataframes: skip narwhals, whose checks are costly
+    # when called from many threads (e.g. for each tree of a forest).
+    if not isinstance(X, np.ndarray) and _nw_is_into_dataframe(X):
         X = nw.from_native(X)
         dtypes = X.schema.dtypes()
         X_is_dataframe = True

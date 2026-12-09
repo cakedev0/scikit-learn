@@ -19,6 +19,7 @@ from sklearn.utils._array_api import get_namespace, get_namespace_and_device
 from sklearn.utils._param_validation import HasMethods, Hidden
 from sklearn.utils._repr_html.estimator import _VisualBlock
 from sklearn.utils._set_output import _get_container_adapter, _safe_set_output
+from sklearn.utils._sparse import _issparse
 from sklearn.utils._tags import get_tags
 from sklearn.utils._user_interface import _print_elapsed_time
 from sklearn.utils.metadata_routing import (
@@ -2238,7 +2239,7 @@ class FeatureUnion(TransformerMixin, _BaseComposition):
 
             return adapter.hstack(Xs)
 
-        if any(sparse.issparse(f) for f in Xs):
+        if any(_issparse(f) for f in Xs):
             return sparse.hstack(Xs).tocsr()
 
         return xp.concat(Xs, axis=1)

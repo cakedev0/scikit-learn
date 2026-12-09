@@ -1,7 +1,12 @@
+import inspect
 import itertools
+import pickle
 import re
+import sys
 import time
 import warnings
+from threading import current_thread
+from typing import Callable, Iterable
 
 import joblib
 import numpy as np
@@ -17,7 +22,15 @@ from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.fixes import _IS_WASM
-from sklearn.utils.parallel import Parallel, delayed
+from sklearn.utils.parallel import (
+    _CONTEXT_AWARE_WARNINGS,
+    Parallel,
+    _get_warning_filters,
+    _joblib_backend_is_set,
+    _parallel_thread_map,
+    _with_config_and_warning_filters,
+    delayed,
+)
 
 
 def get_working_memory():
@@ -134,14 +147,11 @@ def test_filter_warning_propagates(n_jobs, backend):
             )
 
 
-def get_warning_filters():
-    # In free-threading Python >= 3.14, warnings filters are managed through a
-    # ContextVar and warnings.filters is not modified inside a
-    # warnings.catch_warnings context. You need to use warnings._get_filters().
-    # For more details, see
-    # https://docs.python.org/3.14/whatsnew/3.14.html#concurrent-safe-warnings-control
-    filters_func = getattr(warnings, "_get_filters", None)
-    return filters_func() if filters_func is not None else warnings.filters
+# With context-aware warnings, worker threads have the caller's warning filters
+# only if they inherit the caller's context.
+_THREADS_INHERIT_WARNING_FILTERS = not _CONTEXT_AWARE_WARNINGS or getattr(
+    sys.flags, "thread_inherit_context", False
+)
 
 
 def test_check_warnings_threading():
@@ -149,12 +159,12 @@ def test_check_warnings_threading():
     with warnings.catch_warnings():
         warnings.simplefilter("error", category=ConvergenceWarning)
 
-        main_warning_filters = get_warning_filters()
+        main_warning_filters = _get_warning_filters()
 
         assert ("error", None, ConvergenceWarning, None, 0) in main_warning_filters
 
         all_worker_warning_filters = Parallel(n_jobs=2, backend="threading")(
-            delayed(get_warning_filters)() for _ in range(2)
+            delayed(_get_warning_filters)() for _ in range(2)
         )
 
         def normalize_main_module(filters):
@@ -181,6 +191,69 @@ def test_check_warnings_threading():
             ) == normalize_main_module(main_warning_filters)
 
 
+@pytest.mark.parametrize("n_jobs, backend", [(2, "threading"), (1, "sequential")])
+def test_warning_filters_not_reset_in_caller_process(n_jobs, backend):
+    """Tasks running in the caller's process use the caller's warning filters
+    themselves, not a copy: resetting them in each task is racy with
+    process-wide filters (and costly with many threads)."""
+    if backend == "threading" and not _THREADS_INHERIT_WARNING_FILTERS:
+        pytest.skip("Worker threads don't inherit the caller's warning filters")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", category=ConvergenceWarning)
+        main_warning_filters = _get_warning_filters()
+        worker_warning_filters = Parallel(n_jobs=n_jobs, backend=backend)(
+            delayed(_get_warning_filters)() for _ in range(4)
+        )
+    assert all(filters is main_warning_filters for filters in worker_warning_filters)
+
+
+def test_pickled_task_sets_warning_filters():
+    """A pickled task sets the caller's warning filters: it can run in another
+    process."""
+    task, args, kwargs = delayed(raise_warning)()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", category=ConvergenceWarning)
+        task = _with_config_and_warning_filters(
+            task, get_config(), _get_warning_filters()
+        )
+    # Unpickled in the same process, with filters that differ from the caller's.
+    task = pickle.loads(pickle.dumps(task))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=ConvergenceWarning)
+        with pytest.raises(ConvergenceWarning):
+            task(*args, **kwargs)
+
+
+@pytest.mark.parametrize("n_jobs, backend", [(2, "threading"), (1, "sequential")])
+def test_no_warning_with_empty_warning_filters(n_jobs, backend):
+    """An empty list of warning filters is a valid caller's state, not a sign that
+    the task was dispatched by joblib's Parallel."""
+    if backend == "threading" and not _THREADS_INHERIT_WARNING_FILTERS:
+        pytest.skip("Worker threads don't inherit the caller's warning filters")
+
+    with warnings.catch_warnings(record=True) as records:
+        warnings.resetwarnings()
+        Parallel(n_jobs=n_jobs, backend=backend)(delayed(len)([1]) for _ in range(2))
+    assert not records
+
+
+@pytest.mark.parametrize("n_jobs, backend", [(2, "threading"), (1, "sequential")])
+def test_warning_filters_kept_with_joblib_parallel(n_jobs, backend):
+    """Tasks dispatched by joblib's Parallel keep the warning filters they have:
+    the caller's filters are unknown."""
+    if backend == "threading" and not _THREADS_INHERIT_WARNING_FILTERS:
+        pytest.skip("Worker threads don't inherit the caller's warning filters")
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*should be used with")
+        warnings.simplefilter("error", category=ConvergenceWarning)
+        with pytest.raises(ConvergenceWarning):
+            joblib.Parallel(n_jobs=n_jobs, backend=backend)(
+                delayed(raise_warning)() for _ in range(2)
+            )
+
+
 @pytest.mark.xfail(_IS_WASM, reason="Pyodide always use the sequential backend")
 def test_filter_warning_propagates_no_side_effect_with_loky_backend():
     with warnings.catch_warnings():
@@ -195,3 +268,124 @@ def test_filter_warning_propagates_no_side_effect_with_loky_backend():
             joblib.delayed(warnings.warn)("Convergence warning", ConvergenceWarning)
             for _ in range(10)
         )
+
+
+def _function_with_metadata(a, b=1):
+    """Docstring of the function."""
+    return a + b
+
+
+def test_delayed_gives_access_to_the_function_metadata():
+    # `delayed` and the task it creates don't copy the metadata of the
+    # function, but still give access to it.
+    delayed_function = delayed(_function_with_metadata)
+    task, args, kwargs = delayed_function(1, b=2)
+    assert (args, kwargs) == ((1,), {"b": 2})
+
+    for wrapper in (delayed_function, task):
+        assert wrapper.__wrapped__ is _function_with_metadata
+        assert wrapper.__name__ == "_function_with_metadata"
+        assert wrapper.__qualname__ == "_function_with_metadata"
+        assert wrapper.__defaults__ == (1,)
+        assert not hasattr(wrapper, "__not_an_attribute__")
+
+    assert str(inspect.signature(delayed_function)) == "(a, b=1)"
+    assert pickle.loads(pickle.dumps(task)).function is _function_with_metadata
+
+
+@pytest.mark.parametrize(
+    "func,arguments",
+    [
+        (lambda x: x + 1, [range(1000)]),
+        (lambda a, b: a + b, [range(1, 1001), range(2, 1002)]),
+    ],
+)
+@pytest.mark.parametrize("n_jobs", [None, 1, 2, -1])
+def test_parallel_thread_map_results(
+    func: Callable, arguments: list[Iterable], n_jobs: int | None
+) -> None:
+    """Test that `_parallel_thread_map()` gives the same results as `map()`."""
+    expected = list(map(func, *arguments))
+    actual = _parallel_thread_map(n_jobs, func, *arguments)
+    assert not isinstance(actual, list)
+    assert expected == list(actual)
+
+
+@pytest.mark.skipif(joblib.effective_n_jobs(-1) > 1, reason="Single core test")
+def test_parallel_thread_map_parallelism_single_core() -> None:
+    """Test that `_parallel_thread_map()` does not use parallelism when n_jobs == 1."""
+    idents = set()
+
+    def add_ident(_):
+        idents.add(current_thread().ident)
+
+    list(_parallel_thread_map(-1, add_ident, range(20)))
+
+    assert idents == {current_thread().ident}
+
+
+@pytest.mark.skipif(joblib.effective_n_jobs(-1) == 1, reason="Requires multiple cores")
+def test_parallel_thread_map_parallelism_multiple_cores() -> None:
+    """Test that `_parallel_thread_map()` uses parallelism when n_jobs > 1."""
+    idents = set()
+
+    def add_ident(_):
+        # Small delay to ensure jobs get spread across multiple threads:
+        time.sleep(0.001)
+        idents.add(current_thread().ident)
+
+    list(_parallel_thread_map(-1, add_ident, range(500)))
+
+    assert joblib.effective_n_jobs(-1) >= len(idents) > 1
+
+
+@pytest.mark.parametrize("n_jobs", [1, 2, 4])
+def test_parallel_thread_map_raises_the_error_of_a_task(n_jobs) -> None:
+    """An exception raised by a call is raised in the calling thread."""
+
+    def fail_on_7(i):
+        if i == 7:
+            raise ValueError("task 7 failed")
+        return i
+
+    with pytest.raises(ValueError, match="task 7 failed"):
+        list(_parallel_thread_map(n_jobs, fail_on_7, range(50)))
+
+
+def test_parallel_thread_map_preserves_config() -> None:
+    """
+    The scikit-learn config is passed on to threads by
+    ``_parallel_thread_map()``.
+    """
+    with config_context(working_memory=123):
+        results = set(
+            _parallel_thread_map(-1, lambda _: get_working_memory(), range(100))
+        )
+
+    assert_array_equal(results, {123})
+
+
+def test_parallel_thread_map_warnings_settings() -> None:
+    """
+    Warning settings are propagated on to threads by ``_parallel_thread_map()``.
+    """
+    warnings.simplefilter("error", category=ConvergenceWarning)
+
+    with pytest.raises(ConvergenceWarning):
+        list(_parallel_thread_map(-1, lambda _: raise_warning(), range(2)))
+
+
+def test_joblib_backend_is_set():
+    """Only a backend other than threads, set in a context, counts as set."""
+    assert not _joblib_backend_is_set()
+    with joblib.parallel_config(n_jobs=2):
+        assert not _joblib_backend_is_set()
+    with joblib.parallel_config(backend="threading"):
+        assert not _joblib_backend_is_set()
+    with joblib.parallel_config(backend="loky"):
+        assert _joblib_backend_is_set()
+        with joblib.parallel_config(n_jobs=2):
+            assert _joblib_backend_is_set()
+    with joblib.parallel_backend("loky"):
+        assert _joblib_backend_is_set()
+    assert not _joblib_backend_is_set()

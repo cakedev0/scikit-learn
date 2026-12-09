@@ -8,7 +8,6 @@ from itertools import compress, islice
 
 import narwhals.stable.v2 as nw
 import numpy as np
-from scipy.sparse import issparse
 
 from sklearn.utils._array_api import (
     _is_numpy_namespace,
@@ -18,11 +17,15 @@ from sklearn.utils._array_api import (
 )
 from sklearn.utils._dataframe import is_pyarrow_data
 from sklearn.utils._param_validation import Interval, validate_params
+from sklearn.utils._sparse import _issparse
 from sklearn.utils.extmath import _approximate_mode
 from sklearn.utils.fixes import SCIPY_VERSION_BELOW_1_12
 from sklearn.utils.validation import (
     _check_sample_weight,
     _is_arraylike_not_scalar,
+    _is_plain_pandas_df,
+    _nw_is_into_dataframe,
+    _nw_is_into_df_or_series,
     check_array,
     check_consistent_length,
     check_random_state,
@@ -51,7 +54,7 @@ def _array_indexing(array, key, key_dtype, axis):
                 indices = xp.arange(array.shape[axis], device=device)
                 return xp.take(array, indices[key], axis=axis)
 
-    if issparse(array):
+    if _issparse(array):
         if key_dtype == "bool":
             key = np.asarray(key)
         elif SCIPY_VERSION_BELOW_1_12:
@@ -278,13 +281,7 @@ def safe_indexing(X, indices, *, axis=0):
             f"Got {type(X)} instead with {ndim} dimension(s)."
         )
 
-    if (
-        axis == 1
-        and indices_dtype == "str"
-        and not (
-            nw.dependencies.is_into_dataframe(X) or nw.dependencies.is_into_series(X)
-        )
-    ):
+    if axis == 1 and indices_dtype == "str" and not (_nw_is_into_df_or_series(X)):
         raise ValueError(
             "Specifying the columns using strings is only supported for dataframes."
         )
@@ -297,7 +294,7 @@ def safe_indexing(X, indices, *, axis=0):
         # 3) Should also work with _narwhals_indexing, but
         #    test_safe_indexing_pandas_no_settingwithcopy_warning does not pass.
         return _pandas_indexing(X, indices, indices_dtype, axis=axis)
-    elif nw.dependencies.is_into_dataframe(X) or nw.dependencies.is_into_series(X):
+    elif _nw_is_into_df_or_series(X):
         return _narwhals_indexing(X, indices, indices_dtype, axis=axis)
     elif is_pyarrow_data(X):
         # Narwhals Series are backed by ChunkedArray, not Array.
@@ -376,7 +373,10 @@ def _get_column_indices(X, key):
     """
     key_dtype = _determine_key_type(key)
 
-    if nw.dependencies.is_into_dataframe(X):
+    if _is_plain_pandas_df(X):
+        n_columns = X.shape[1]
+        column_names = X.columns.tolist()
+    elif _nw_is_into_dataframe(X):
         # Note: narwhals raises DuplicateError if column names are not unique.
         df_nw = nw.from_native(X)
         n_columns = df_nw.shape[1]
@@ -607,7 +607,7 @@ def resample(
         indices = random_state.permutation(indices)
 
     # convert sparse matrices to CSR for row-based indexing
-    arrays = [a.tocsr() if issparse(a) else a for a in arrays]
+    arrays = [a.tocsr() if _issparse(a) else a for a in arrays]
     resampled_arrays = [safe_indexing(a, indices) for a in arrays]
     if len(resampled_arrays) == 1:
         # syntactic sugar for the unit argument case

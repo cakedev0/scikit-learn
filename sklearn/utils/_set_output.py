@@ -6,10 +6,10 @@ from functools import wraps
 from typing import Protocol, runtime_checkable
 
 import numpy as np
-from scipy.sparse import issparse
 
 from sklearn._config import get_config
 from sklearn.utils._available_if import available_if
+from sklearn.utils._sparse import _issparse
 from sklearn.utils.fixes import parse_version
 
 
@@ -290,7 +290,7 @@ def _wrap_data_with_container(method, data_to_wrap, original_input, estimator):
         return data_to_wrap
 
     dense_config = output_config["dense"]
-    if issparse(data_to_wrap):
+    if _issparse(data_to_wrap):
         raise ValueError(
             "The transformer outputs a scipy sparse matrix. "
             "Try to set the transformer output to a dense array or disable "
