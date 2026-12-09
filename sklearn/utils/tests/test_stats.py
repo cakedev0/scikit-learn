@@ -427,7 +427,7 @@ def test_weighted_percentile_array_api_consistency(
 @pytest.mark.parametrize("average", [True, False])
 def test_weighted_percentile_array_api_old_scipy(monkeypatch, average):
     """Check `_weighted_percentile` with a SciPy without weighted quantiles."""
-    xp = pytest.importorskip("array_api_strict")
+    xp, _ = _array_api_for_tests("array_api_strict")
     monkeypatch.setattr("sklearn.utils.stats.sp_version", parse_version("1.16.0"))
     rng = np.random.RandomState(0)
     X_np = rng.uniform(size=(30, 3))

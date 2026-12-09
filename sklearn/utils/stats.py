@@ -267,11 +267,13 @@ def _map_columns(func, X, columns=None, max_n_threads=None):
     if n_threads <= 1:
         return _map_columns_chunk(func, X, columns)
 
-    # joblib has a significant overhead per task: submit one task per thread rather
-    # than one per column.
+    # joblib has a significant overhead per task: submit chunks of columns rather
+    # than single columns. A few chunks per thread keep the load balanced when
+    # columns or cores are uneven.
+    n_chunks = min(n_columns, 4 * n_threads)
     results = Parallel(n_jobs=n_threads, backend="threading")(
         delayed(_map_columns_chunk)(func, X, chunk)
-        for chunk in np.array_split(np.asarray(columns), n_threads)
+        for chunk in np.array_split(np.asarray(columns), n_chunks)
     )
     return list(chain.from_iterable(results))
 
