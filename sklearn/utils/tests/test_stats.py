@@ -13,9 +13,11 @@ from sklearn.utils._array_api import (
 from sklearn.utils.estimator_checks import _array_api_for_tests
 from sklearn.utils.fixes import np_version, parse_version
 from sklearn.utils.stats import (
+    _map_columns,
     _nanquantile,
+    _percentile_1d_sorted,
+    _percentile_columns,
     _weighted_percentile,
-    _weighted_percentile_1d_sorted,
 )
 
 
@@ -200,12 +202,71 @@ def test_weighted_percentile_1d_sorted_matches_weighted_percentile(
     ]:
         sample_weight = rng.uniform(low=0.1, high=10, size=x.shape[0])
 
-        percentile = _weighted_percentile_1d_sorted(x, sample_weight, percentile_rank)
+        percentile = _percentile_1d_sorted(
+            x, percentile_rank, sample_weight, average=True
+        )
         expected_percentile = _weighted_percentile(
             x, sample_weight, percentile_rank, average=True
         )
 
         assert_allclose(percentile, expected_percentile)
+
+
+@pytest.mark.parametrize("average", [True, False])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_percentile_columns_matches_numpy(global_random_seed, average, dtype):
+    """Check `_percentile_columns` without weights against `np.nanpercentile`."""
+    rng = np.random.RandomState(global_random_seed)
+    # Few distinct values, so that percentiles fall exactly on data points.
+    X = rng.randint(10, size=(40, 5)).astype(dtype)
+    X[rng.uniform(size=X.shape) < 0.2] = np.nan
+    X[:, 1] = rng.uniform(size=X.shape[0])
+    percentile_rank = np.concatenate([[0, 2.5, 50, 100], rng.uniform(0, 100, size=5)])
+
+    percentiles = _percentile_columns(X, percentile_rank, average=average)
+
+    expected_percentiles = np.nanpercentile(
+        X,
+        percentile_rank,
+        axis=0,
+        method="averaged_inverted_cdf" if average else "inverted_cdf",
+    ).T
+    assert percentiles.dtype == dtype
+    assert_allclose(percentiles, expected_percentiles)
+
+
+def test_percentile_columns_nothing_to_take_percentiles_of():
+    """Check that the percentiles of a column without values are NaN."""
+    X = np.array([[np.nan, 1.0, 3.0], [np.nan, 2.0, np.nan], [np.nan, 5.0, 4.0]])
+    percentile_rank = np.array([20.0, 100.0])
+
+    percentiles = _percentile_columns(X, percentile_rank)
+    assert_array_equal(percentiles, [[np.nan, np.nan], [1, 5], [3, 4]])
+
+    # Zero weights for all the values that are not missing in the last column.
+    sample_weight = np.array([0.0, 1.0, 0.0])
+    percentiles = _percentile_columns(X, percentile_rank, sample_weight)
+    assert_array_equal(percentiles, [[np.nan, np.nan], [2, 2], [np.nan, np.nan]])
+
+
+def test_map_columns_threads():
+    """Check `_map_columns` on an input large enough to use threads."""
+    rng = np.random.RandomState(0)
+    X = rng.uniform(size=(500_000, 7))
+
+    def func(column, feature_idx):
+        return feature_idx, column.max()
+
+    expected_results = [
+        (feature_idx, X[:, feature_idx].max()) for feature_idx in range(7)
+    ]
+    assert _map_columns(func, X) == expected_results
+    assert _map_columns(func, X, max_n_threads=1) == expected_results
+
+    columns = [5, 0, 3, 2, 6]
+    assert _map_columns(func, X, columns=columns) == [
+        expected_results[feature_idx] for feature_idx in columns
+    ]
 
 
 @pytest.mark.parametrize("percentile_rank", [50, [20, 35, 50]])
@@ -361,6 +422,24 @@ def test_weighted_percentile_array_api_consistency(
         assert result_xp_np.dtype == result_np.dtype == np.float32
     else:
         assert result_xp_np.dtype == np.float64
+
+
+@pytest.mark.parametrize("average", [True, False])
+def test_weighted_percentile_array_api_old_scipy(monkeypatch, average):
+    """Check `_weighted_percentile` with a SciPy without weighted quantiles."""
+    xp = pytest.importorskip("array_api_strict")
+    monkeypatch.setattr("sklearn.utils.stats.sp_version", parse_version("1.16.0"))
+    rng = np.random.RandomState(0)
+    X_np = rng.uniform(size=(30, 3))
+    weights_np = rng.randint(3, size=30).astype(np.float64)
+
+    result_np = _weighted_percentile(X_np, weights_np, [10, 50], average=average)
+    with config_context(array_api_dispatch=True):
+        result_xp = _weighted_percentile(
+            xp.asarray(X_np), xp.asarray(weights_np), [10, 50], average=average
+        )
+        assert get_namespace(result_xp)[0] == get_namespace(xp.asarray(X_np))[0]
+        assert_allclose(move_to(result_xp, xp=np, device="cpu"), result_np)
 
 
 @pytest.mark.parametrize("average", [True, False])

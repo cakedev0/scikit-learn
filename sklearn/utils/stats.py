@@ -1,13 +1,21 @@
 # Authors: The scikit-learn developers
 # SPDX-License-Identifier: BSD-3-Clause
 
+from itertools import chain
+
 import numpy as np
+import scipy
 
 from sklearn.utils._array_api import (
+    _convert_to_numpy,
     _find_matching_floating_dtype,
+    _is_numpy_namespace,
     get_namespace_and_device,
 )
 from sklearn.utils._indexing import safe_indexing
+from sklearn.utils._openmp_helpers import _openmp_effective_n_threads
+from sklearn.utils.fixes import parse_version, sp_version
+from sklearn.utils.parallel import Parallel, delayed
 
 
 def _nanquantile(X, feature, quantiles):
@@ -47,6 +55,11 @@ def _weighted_percentile(
     method when `average=False` (default) and 'averaged_inverted_cdf' when
     `average=True`.
 
+    NumPy inputs are handled by `_percentile_columns`. Other array namespaces are
+    handled by `scipy.stats.quantile`, which supports weights from SciPy 1.17. With
+    an older SciPy, the computation is done with NumPy on CPU and the result is moved
+    back to the namespace and device of `array`.
+
     For an array ordered by increasing values, when the percentile lies exactly on a
     data point:
 
@@ -70,9 +83,10 @@ def _weighted_percentile(
 
     If `array` is a 2D array, the `values` are selected along axis 0.
 
-    `NaN` values are ignored by setting their weights to 0. If `array` is 2D, this
-    is done in a column-isolated manner: a `NaN` in the second column, does not impact
-    the percentile computed for the first column even if `sample_weight` is 1D.
+    `NaN` values are ignored. If `array` is 2D, this is done in a column-isolated
+    manner: a `NaN` in the second column, does not impact the percentile computed for
+    the first column even if `sample_weight` is 1D. The percentiles of a column with
+    no value of non-zero weight other than `NaN` are `NaN`.
 
         .. versionchanged:: 1.7
             Supports handling of `NaN` values.
@@ -125,118 +139,38 @@ def _weighted_percentile(
     sample_weight = xp.asarray(sample_weight, dtype=floating_dtype, device=device)
     percentile_rank = xp.asarray(percentile_rank, dtype=floating_dtype, device=device)
 
-    if xp.all(sample_weight == 0):
-        return xp.nan
-
     n_dim = array.ndim
     if n_dim == 0:
         return array
-    if array.ndim == 1:
+    if n_dim == 1:
         array = xp.reshape(array, (-1, 1))
-    # When sample_weight 1D, repeat for each array.shape[1]
-    if array.shape != sample_weight.shape and array.shape[0] == sample_weight.shape[0]:
-        sample_weight = xp.tile(sample_weight, (array.shape[1], 1)).T
 
     n_dim_percentile = percentile_rank.ndim
     if n_dim_percentile == 0:
         percentile_rank = xp.reshape(percentile_rank, (1,))
 
-    # Sort `array` and `sample_weight` along axis=0:
-    sorted_idx = xp.argsort(array, axis=0, stable=False)
-    sorted_weights = xp.take_along_axis(sample_weight, sorted_idx, axis=0)
-
-    # Set NaN values in `sample_weight` to 0. Only perform this operation if NaN
-    # values present to avoid temporary allocations of size `(n_samples, n_features)`.
-    n_features = array.shape[1]
-    largest_value_per_column = array[
-        sorted_idx[-1, ...], xp.arange(n_features, device=device)
-    ]
-    # NaN values get sorted to end (largest value)
-    if xp.any(xp.isnan(largest_value_per_column)):
-        sorted_nan_mask = xp.take_along_axis(xp.isnan(array), sorted_idx, axis=0)
-        sorted_weights[sorted_nan_mask] = 0
-
-    # Compute the weighted cumulative distribution function (CDF) based on
-    # `sample_weight` and scale `percentile_rank` along it.
-    #
-    # Note: we call `xp.cumulative_sum` on the transposed `sorted_weights` to
-    # ensure that the result is of shape `(n_features, n_samples)` so
-    # `xp.searchsorted` calls take contiguous inputs as a result (for
-    # performance reasons).
-    weight_cdf = xp.cumulative_sum(sorted_weights.T, axis=1)
-
-    n_percentiles = percentile_rank.shape[0]
-    result = xp.empty((n_features, n_percentiles), dtype=floating_dtype, device=device)
-
-    for p_idx, p_rank in enumerate(percentile_rank):
-        adjusted_percentile_rank = p_rank / 100 * weight_cdf[..., -1]
-
-        # Ignore leading `sample_weight=0` observations
-        # when `percentile_rank=0` (#20528)
-        mask = adjusted_percentile_rank == 0
-        adjusted_percentile_rank[mask] = xp.nextafter(
-            adjusted_percentile_rank[mask], adjusted_percentile_rank[mask] + 1
+    if _is_numpy_namespace(xp):
+        result = _percentile_columns(array, percentile_rank, sample_weight, average)
+    elif sp_version >= parse_version("1.17"):
+        if sample_weight.ndim == 1:
+            sample_weight = xp.reshape(sample_weight, (-1, 1))
+        result = scipy.stats.quantile(
+            array,
+            xp.reshape(percentile_rank, (-1, 1)) / 100,
+            method="averaged_inverted_cdf" if average else "inverted_cdf",
+            axis=0,
+            nan_policy="omit",
+            keepdims=True,
+            weights=xp.broadcast_to(sample_weight, array.shape),
+        ).T
+    else:
+        result = _percentile_columns(
+            _convert_to_numpy(array, xp),
+            _convert_to_numpy(percentile_rank, xp),
+            _convert_to_numpy(sample_weight, xp),
+            average,
         )
-        # For each feature with index j, find sample index i of the scalar value
-        # `adjusted_percentile_rank[j]` in 1D array `weight_cdf[j]`, such that:
-        # weight_cdf[j, i-1] < adjusted_percentile_rank[j] <= weight_cdf[j, i].
-        # Note `searchsorted` defaults to equality on the right, whereas Hyndman and Fan
-        # reference equation has equality on the left.
-        percentile_indices = xp.stack(
-            [
-                xp.searchsorted(
-                    weight_cdf[feature_idx, ...], adjusted_percentile_rank[feature_idx]
-                )
-                for feature_idx in range(weight_cdf.shape[0])
-            ],
-        )
-        # `percentile_indices` may be equal to `sorted_idx.shape[0]` due to floating
-        # point error (see #11813)
-        max_idx = sorted_idx.shape[0] - 1
-        percentile_indices = xp.clip(percentile_indices, 0, max_idx)
-
-        col_indices = xp.arange(array.shape[1], device=device)
-        percentile_in_sorted = sorted_idx[percentile_indices, col_indices]
-
-        if average:
-            # From Hyndman and Fan (1996), `fraction_above` is `g`
-            fraction_above = (
-                weight_cdf[col_indices, percentile_indices] - adjusted_percentile_rank
-            )
-            is_fraction_above = fraction_above > xp.finfo(floating_dtype).eps
-            percentile_plus_one_indices = xp.clip(percentile_indices + 1, 0, max_idx)
-            percentile_plus_one_in_sorted = sorted_idx[
-                percentile_plus_one_indices, col_indices
-            ]
-            # Handle case when next index ('plus one') has sample weight of 0
-            zero_weight_cols = col_indices[
-                sorted_weights[percentile_plus_one_indices, col_indices] == 0
-            ]
-            for col_idx in zero_weight_cols:
-                cdf_val = weight_cdf[col_idx, percentile_indices[col_idx]]
-                # Search for next index where `weighted_cdf` is greater
-                next_index = xp.searchsorted(
-                    weight_cdf[col_idx, ...], cdf_val, side="right"
-                )
-                # Handle case where there are trailing 0 sample weight samples
-                # and `percentile_indices` is already max index
-                if next_index > max_idx:
-                    # use original `percentile_indices` again
-                    next_index = percentile_indices[col_idx]
-
-                percentile_plus_one_in_sorted[col_idx] = sorted_idx[next_index, col_idx]
-
-            result[..., p_idx] = xp.where(
-                is_fraction_above,
-                array[percentile_in_sorted, col_indices],
-                (
-                    array[percentile_in_sorted, col_indices]
-                    + array[percentile_plus_one_in_sorted, col_indices]
-                )
-                / 2,
-            )
-        else:
-            result[..., p_idx] = array[percentile_in_sorted, col_indices]
+        result = xp.asarray(result, device=device)
 
     if n_dim_percentile == 0:
         result = result[..., 0]
@@ -244,28 +178,198 @@ def _weighted_percentile(
     return result[0, ...] if n_dim == 1 else result
 
 
-def _weighted_percentile_1d_sorted(array, sample_weight, percentile_rank):
-    """Compute weighted percentiles for sorted 1D data and percentile ranks.
+def _percentile_columns(
+    X, percentile_rank, sample_weight=None, average=False, max_n_threads=None
+):
+    """Compute the percentiles of each column of a NumPy array.
 
-    This implements the "averaged_inverted_cdf" method as computed by
-    `_weighted_percentile(..., average=True)`, but it expects:
-    - `array` is sorted
-    - `array` has no NaN values
-    - `sample_weight` has strictly positive values
-    - `percentile_rank` is a 1D array
+    This implements the "inverted_cdf" (`average=False`) and "averaged_inverted_cdf"
+    (`average=True`) methods of `np.percentile`, with support for sample weights.
+    Missing values and samples with a zero weight are ignored.
+
+    Each column is sorted on its own, and the columns are spread over threads when
+    `X` is large enough.
+
+    Parameters
+    ----------
+    X : ndarray of shape (n_samples, n_features)
+        Values to take the percentiles of.
+
+    percentile_rank : ndarray of shape (n_percentiles,)
+        The probability levels of the percentiles to compute, in percent.
+
+    sample_weight : ndarray of shape (n_samples,) or (n_samples, n_features), \
+            default=None
+        Weights of the samples. If None, all the samples have the same weight.
+
+    average : bool, default=False
+        Whether to use the "averaged_inverted_cdf" method instead of "inverted_cdf".
+
+    max_n_threads : int, default=None
+        The maximum number of threads to use, see `_map_columns`.
+
+    Returns
+    -------
+    percentiles : ndarray of shape (n_features, n_percentiles)
+        The percentiles of each column. They are NaN for a column with no value to
+        take the percentiles of.
     """
-    weight_cdf = np.cumsum(sample_weight, dtype=array.dtype)
-    adjusted_percentile_rank = percentile_rank / 100 * weight_cdf[-1]
+    weights_per_column = sample_weight is not None and sample_weight.ndim == 2
 
-    percentile_indices = np.searchsorted(weight_cdf, adjusted_percentile_rank)
-    percentile_indices = np.clip(percentile_indices, 0, array.shape[0] - 1)
+    def column_percentiles(column, feature_idx):
+        column_weight = (
+            sample_weight[:, feature_idx] if weights_per_column else sample_weight
+        )
+        column, column_weight = _sort_1d(column, column_weight)
+        if column.shape[0] == 0:
+            return np.full(percentile_rank.shape[0], np.nan, dtype=column.dtype)
+        return _percentile_1d_sorted(column, percentile_rank, column_weight, average)
 
-    fraction_above = weight_cdf[percentile_indices] - adjusted_percentile_rank
-    is_fraction_above = fraction_above > np.finfo(array.dtype).eps
-    percentile_plus_one_indices = np.clip(percentile_indices + 1, 0, array.shape[0] - 1)
+    return np.stack(_map_columns(column_percentiles, X, max_n_threads=max_n_threads))
 
-    return np.where(
-        is_fraction_above,
-        array[percentile_indices],
-        (array[percentile_indices] + array[percentile_plus_one_indices]) / 2,
+
+def _map_columns(func, X, columns=None, max_n_threads=None):
+    """Call `func(X[:, j], j)` for each column `j`, with threads when `X` is large.
+
+    `func` must spend most of its time in code that releases the GIL, sorting with
+    NumPy for instance.
+
+    Parameters
+    ----------
+    func : callable
+        Called with a column of `X` and its index.
+
+    X : ndarray of shape (n_samples, n_features)
+        The data to map over.
+
+    columns : sequence of int, default=None
+        The indices of the columns to map over. If None, all the columns.
+
+    max_n_threads : int, default=None
+        The maximum number of threads to use. `_openmp_effective_n_threads` is called
+        with this value to determine the upper bound. Fewer threads are used on small
+        inputs.
+
+    Returns
+    -------
+    results : list
+        The return value of `func` for each column of `columns`.
+    """
+    if columns is None:
+        columns = range(X.shape[1])
+    n_columns = len(columns)
+    max_n_threads = _openmp_effective_n_threads(max_n_threads)
+    # Starting joblib threads is expensive: only use one per ~1M values. This
+    # heuristic might need to be re-tuned if the overhead of joblib's threading
+    # backend gets lower.
+    n_threads = max(
+        1, min((n_columns * X.shape[0]) // 1_000_000, n_columns, max_n_threads)
     )
+    if n_threads == 1:
+        return _map_columns_chunk(func, X, columns)
+
+    # joblib has a significant overhead per task: submit one task per thread rather
+    # than one per column.
+    results = Parallel(n_jobs=n_threads, backend="threading")(
+        delayed(_map_columns_chunk)(func, X, chunk)
+        for chunk in np.array_split(np.asarray(columns), n_threads)
+    )
+    return list(chain.from_iterable(results))
+
+
+def _map_columns_chunk(func, X, columns):
+    return [func(X[:, feature_idx], feature_idx) for feature_idx in columns]
+
+
+def _sort_1d(array, sample_weight=None):
+    """Sort the values of a 1D array, without the ones to ignore in percentiles.
+
+    Parameters
+    ----------
+    array : ndarray of shape (n_samples,)
+        The values to sort.
+
+    sample_weight : ndarray of shape (n_samples,), default=None
+        Weights of the samples.
+
+    Returns
+    -------
+    sorted_array : ndarray of shape (n_kept,)
+        The sorted values of `array`, in a new contiguous array, without the missing
+        values and the values with a zero weight.
+
+    sorted_weight : ndarray of shape (n_kept,) or None
+        The weights of the values of `sorted_array`, or None if `sample_weight` is
+        None.
+    """
+    if sample_weight is None:
+        array = np.sort(array)
+        # Missing values are sorted last.
+        return array[: np.searchsorted(array, np.nan)], None
+
+    # Filter before sorting: the plateaus that zero weights leave in the cumulated
+    # weights would have to be skipped otherwise, and argsort is much slower with
+    # missing values (which is not the case of sort).
+    kept = sample_weight != 0
+    kept &= ~np.isnan(array)
+    if not kept.all():
+        array = array[kept]
+        sample_weight = sample_weight[kept]
+
+    sorted_idx = np.argsort(array)
+    return array[sorted_idx], sample_weight[sorted_idx]
+
+
+def _percentile_1d_sorted(array, percentile_rank, sample_weight=None, average=False):
+    """Compute the percentiles of a sorted 1D array.
+
+    This implements the "inverted_cdf" (`average=False`) and "averaged_inverted_cdf"
+    (`average=True`) methods of `np.percentile`, with support for sample weights.
+
+    Parameters
+    ----------
+    array : ndarray of shape (n_samples,)
+        Sorted floating point values, without missing values. Must not be empty.
+
+    percentile_rank : ndarray of shape (n_percentiles,)
+        The probability levels of the percentiles to compute, in percent.
+
+    sample_weight : ndarray of shape (n_samples,), default=None
+        Weights of the values of `array`, all strictly positive. If None, all the
+        values have the same weight.
+
+    average : bool, default=False
+        Whether to use the "averaged_inverted_cdf" method instead of "inverted_cdf".
+
+    Returns
+    -------
+    percentiles : ndarray of shape (n_percentiles,)
+        The percentiles of `array`.
+    """
+    max_idx = array.shape[0] - 1
+    # `target` is the cumulated weight to reach for each percentile, `indices` is the
+    # first index where the cumulated weight reaches it.
+    if sample_weight is None:
+        target = percentile_rank / 100 * array.shape[0]
+        indices = np.ceil(target).astype(np.intp) - 1
+    else:
+        weight_cdf = np.cumsum(sample_weight, dtype=array.dtype)
+        target = percentile_rank / 100 * weight_cdf[-1]
+        indices = np.searchsorted(weight_cdf, target)
+    # `indices` is -1 for `percentile_rank=0` without weights, and can be
+    # `max_idx + 1` with weights due to floating point errors.
+    percentiles = array[np.clip(indices, 0, max_idx)]
+    if not average:
+        return percentiles
+
+    # When the cumulated weight is exactly the target, the percentile is the average
+    # of this value and the next one.
+    if sample_weight is None:
+        is_exact = target == np.floor(target)
+    else:
+        is_exact = (
+            weight_cdf[np.clip(indices, 0, max_idx)] - target
+            <= np.finfo(array.dtype).eps
+        )
+    next_values = array[np.clip(indices + 1, 0, max_idx)]
+    return np.where(is_exact, (percentiles + next_values) / 2, percentiles)
