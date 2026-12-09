@@ -258,14 +258,13 @@ def _map_columns(func, X, columns=None, max_n_threads=None):
     if columns is None:
         columns = range(X.shape[1])
     n_columns = len(columns)
-    max_n_threads = _openmp_effective_n_threads(max_n_threads)
     # Starting joblib threads is expensive: only use one per ~1M values. This
     # heuristic might need to be re-tuned if the overhead of joblib's threading
     # backend gets lower.
-    n_threads = max(
-        1, min((n_columns * X.shape[0]) // 1_000_000, n_columns, max_n_threads)
-    )
-    if n_threads == 1:
+    n_threads = min((n_columns * X.shape[0]) // 1_000_000, n_columns)
+    if n_threads > 1:
+        n_threads = min(n_threads, _openmp_effective_n_threads(max_n_threads))
+    if n_threads <= 1:
         return _map_columns_chunk(func, X, columns)
 
     # joblib has a significant overhead per task: submit one task per thread rather
@@ -315,6 +314,9 @@ def _sort_1d(array, sample_weight=None):
     if not kept.all():
         array = array[kept]
         sample_weight = sample_weight[kept]
+    else:
+        # Reordering a column of a C-ordered array with `sorted_idx` is slow.
+        array = np.ascontiguousarray(array)
 
     sorted_idx = np.argsort(array)
     return array[sorted_idx], sample_weight[sorted_idx]
