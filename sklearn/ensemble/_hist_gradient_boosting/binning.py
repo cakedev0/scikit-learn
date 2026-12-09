@@ -23,8 +23,7 @@ from sklearn.ensemble._hist_gradient_boosting.common import (
 from sklearn.utils import check_array, check_random_state
 from sklearn.utils._bitset import set_bitset_memoryview
 from sklearn.utils._openmp_helpers import _openmp_effective_n_threads
-from sklearn.utils.parallel import Parallel, delayed
-from sklearn.utils.stats import _weighted_percentile_1d_sorted
+from sklearn.utils.stats import _map_columns, _percentile_1d_sorted, _sort_1d
 from sklearn.utils.validation import check_is_fitted
 
 
@@ -50,30 +49,9 @@ def _find_binning_thresholds(col_data, max_bins, sample_weight=None):
         A given value x will be mapped into bin value i iff
         bining_thresholds[i - 1] < x <= binning_thresholds[i]
     """
-    # The data will be sorted anyway to find distinct values and again in percentile,
-    # so we do it here, like once and for all. Sorting also returns a contiguous array.
-    if sample_weight is None:
-        col_data = np.sort(col_data)
-        # ignore missing values when computing bin thresholds
-        idx_nan = np.searchsorted(col_data, np.nan)
-        col_data = col_data[:idx_nan]
-    else:
-        # First, remove missing values because argsort is much slower when missing
-        # values are present (which is not the case for sort).
-        missing_mask = np.isnan(col_data)
-        if missing_mask.any():
-            col_data = col_data[~missing_mask]
-            sample_weight = sample_weight[~missing_mask]
-
-        # If 0-weighted values exist, we need to remove those
-        # before calculating the distinct points.
-        nnz_sw = sample_weight != 0
-        col_data = col_data[nnz_sw]
-        sample_weight = sample_weight[nnz_sw]
-
-        sort_idx = np.argsort(col_data)
-        col_data = col_data[sort_idx]
-        sample_weight = sample_weight[sort_idx]
+    # Sorting is needed to find the distinct values and to compute the percentiles:
+    # it is done once for both.
+    col_data, sample_weight = _sort_1d(col_data, sample_weight)
 
     # fast way for n_distinct = len(np.unique(col_data))
     distinct_mask = np.empty(len(col_data), dtype=bool)
@@ -87,21 +65,11 @@ def _find_binning_thresholds(col_data, max_bins, sample_weight=None):
         # Calculate midpoints if distinct values <= max_bins
         distinct_values = col_data[distinct_mask]
         bin_thresholds = sliding_window_view(distinct_values, 2).mean(axis=1)
-    elif sample_weight is None:
-        # We compute bin edges using the output of np.percentile with
-        # the "averaged_inverted_cdf" interpolation method that is consistent
-        # with the code for the sample_weight != None case.
-        percentiles = np.linspace(0, 100, num=max_bins + 1)
-        percentiles = percentiles[1:-1]
-        bin_thresholds = np.percentile(
-            col_data, percentiles, method="averaged_inverted_cdf"
-        )
-        assert bin_thresholds.shape[0] == max_bins - 1
     else:
         percentiles = np.linspace(0, 100, num=max_bins + 1)
         percentiles = percentiles[1:-1]
-        bin_thresholds = _weighted_percentile_1d_sorted(
-            col_data, sample_weight, percentiles
+        bin_thresholds = _percentile_1d_sorted(
+            col_data, percentiles, sample_weight, average=True
         )
         assert bin_thresholds.shape[0] == max_bins - 1
     # Remove duplicated thresholds if they exist.
@@ -289,28 +257,15 @@ class _BinMapper(TransformerMixin, BaseEstimator):
         self.bin_thresholds_ = [None] * n_features
         n_bins_non_missing = [None] * n_features
 
-        n_features_to_bin = sum(
-            not self.is_categorical_[f_idx] for f_idx in range(n_features)
-        )
-        max_n_threads = _openmp_effective_n_threads(self.max_n_threads)
-        # Starting joblib threads is expensive: only use one per ~1M values to bin.
-        # This heuristic might need to be re-tuned if the overhead of joblib's
-        # threading backend gets lower.
-        n_threads = max(
-            1,
-            min(
-                (n_features_to_bin * X.shape[0]) // 1_000_000,
-                n_features_to_bin,
-                max_n_threads,
+        non_cat_thresholds = _map_columns(
+            lambda col_data, f_idx: _find_binning_thresholds(
+                col_data, max_bins, sample_weight=sample_weight
             ),
-        )
-
-        non_cat_thresholds = Parallel(n_jobs=n_threads, backend="threading")(
-            delayed(_find_binning_thresholds)(
-                X[:, f_idx], max_bins, sample_weight=sample_weight
-            )
-            for f_idx in range(n_features)
-            if not self.is_categorical_[f_idx]
+            X,
+            columns=[
+                f_idx for f_idx in range(n_features) if not self.is_categorical_[f_idx]
+            ],
+            max_n_threads=self.max_n_threads,
         )
         non_cat_idx = 0
         for f_idx in range(n_features):
