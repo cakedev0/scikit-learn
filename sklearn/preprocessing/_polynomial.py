@@ -41,9 +41,11 @@ from sklearn.utils.validation import (
     validate_data,
 )
 
-# `BSpline.design_matrix` can write the dense matrix into a given array, without
-# holding the GIL, in recent SciPy versions only.
-_DESIGN_MATRIX_HAS_OUT = "out" in inspect.signature(BSpline.design_matrix).parameters
+# `BSpline.design_matrix` can return a dense array, computed without holding the
+# GIL, in recent SciPy versions only.
+_DESIGN_MATRIX_HAS_DENSE = (
+    "dense" in inspect.signature(BSpline.design_matrix).parameters
+)
 
 # Bounds on the number of samples transformed at once: small enough for the
 # output of one feature to stay in the CPU cache, large enough to amortize the
@@ -1088,8 +1090,8 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
 
         XBS = np.empty((n_samples, n_features * n_cols), dtype=dtype, order=self.order)
         # Python threads are enough: SciPy and NumPy release the GIL where the
-        # time is spent. Without the `out` argument, SciPy holds it.
-        n_threads = _openmp_effective_n_threads() if _DESIGN_MATRIX_HAS_OUT else 1
+        # time is spent. Without the `dense` argument, SciPy holds it.
+        n_threads = _openmp_effective_n_threads() if _DESIGN_MATRIX_HAS_DENSE else 1
         max_batch_size = _SPLINE_MAX_BATCH_SIZE
         if _is_gil_enabled():
             n_threads = min(n_threads, _SPLINE_MAX_THREADS_GIL)
@@ -1138,22 +1140,16 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
             x_eval = x
             extrapolate = spl.extrapolate
 
-        if not _DESIGN_MATRIX_HAS_OUT:
-            values = spl(x_eval)
-        elif out.dtype == np.float64 and n_cols == n_basis:
-            values = BSpline.design_matrix(x_eval, spl.t, degree, extrapolate, out=out)
-        else:
+        if _DESIGN_MATRIX_HAS_DENSE:
             values = BSpline.design_matrix(
-                x_eval,
-                spl.t,
-                degree,
-                extrapolate,
-                out=np.empty((x.shape[0], n_basis)),
+                x_eval, spl.t, degree, extrapolate, dense=True
             )
             if self.extrapolation == "periodic" and degree > 0:
                 # Periodic splines are the sum of the first and of the last
                 # `degree` B-splines.
                 values[:, :degree] += values[:, n_basis - degree :]
+        else:
+            values = spl(x_eval)
 
         if self.extrapolation in ("constant", "linear"):
             below, above = x < xmin, x > xmax
@@ -1173,8 +1169,7 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
 
         if has_nan:
             values[nan_mask] = 0
-        if values is not out:
-            out[:] = values[:, :n_cols]
+        out[:] = values[:, :n_cols]
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
