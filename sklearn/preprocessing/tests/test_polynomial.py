@@ -546,6 +546,37 @@ def test_spline_transformer_features_encoded_independently(
     assert_allclose_dense_sparse(X_trans, expected, atol=1e-12)
 
 
+@pytest.mark.parametrize(
+    "extrapolation", ["constant", "linear", "continue", "periodic"]
+)
+@pytest.mark.parametrize("include_bias", [True, False])
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_spline_transformer_threads(extrapolation, include_bias, order, monkeypatch):
+    """Check that the output doesn't depend on the number of threads."""
+    # Several batches of samples, so that threads have something to share.
+    for name in ("MIN_BATCH_SIZE", "MAX_BATCH_SIZE", "MAX_BATCH_SIZE_GIL"):
+        monkeypatch.setattr(f"sklearn.preprocessing._polynomial._SPLINE_{name}", 50)
+    rng = np.random.RandomState(0)
+    X = rng.randn(300, 3)
+    X_test = 2 * rng.randn(500, 3)
+    X_test[rng.rand(500, 3) < 0.05] = np.nan
+
+    params = dict(
+        extrapolation=extrapolation,
+        include_bias=include_bias,
+        order=order,
+        handle_missing="zeros",
+    )
+    splt = SplineTransformer(**params).fit(X)
+    n_threads = "sklearn.preprocessing._polynomial._openmp_effective_n_threads"
+    monkeypatch.setattr(n_threads, lambda: 1)
+    X_trans = splt.transform(X_test)
+    monkeypatch.setattr(n_threads, lambda: 4)
+    X_trans_threads = splt.transform(X_test)
+    assert_array_equal(X_trans, X_trans_threads)
+    assert X_trans_threads.flags[f"{order}_CONTIGUOUS"]
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("sparse_output", [False, True])
 @pytest.mark.parametrize("knots", ["uniform", "quantile"])
