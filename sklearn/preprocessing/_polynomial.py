@@ -12,7 +12,6 @@ from itertools import combinations_with_replacement as combinations_w_r
 from numbers import Integral
 
 import numpy as np
-from joblib import effective_n_jobs
 from scipy import sparse
 from scipy.interpolate import BSpline
 from scipy.special import comb
@@ -29,6 +28,7 @@ from sklearn.utils._array_api import (
     get_namespace_and_device,
     supported_float_dtypes,
 )
+from sklearn.utils._openmp_helpers import _openmp_effective_n_threads
 from sklearn.utils._param_validation import Interval, StrOptions
 from sklearn.utils.fixes import _is_gil_enabled
 from sklearn.utils.parallel import Parallel, delayed
@@ -681,15 +681,6 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
 
         .. versionadded:: 1.2
 
-    n_jobs : int, default=None
-        Number of threads used by `transform` for the dense output. ``None``
-        means 1 unless in a :obj:`joblib.parallel_backend` context. ``-1``
-        means using all processors. See :term:`Glossary <n_jobs>` for more
-        details. With the GIL enabled, at most 8 threads are used: more threads
-        make `transform` slower.
-
-        .. versionadded:: 1.10
-
     Attributes
     ----------
     bsplines_ : list of shape (n_features,)
@@ -753,7 +744,6 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         "order": [StrOptions({"C", "F"})],
         "handle_missing": [StrOptions({"error", "zeros"})],
         "sparse_output": ["boolean"],
-        "n_jobs": [Integral, None],
     }
 
     def __init__(
@@ -767,7 +757,6 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         order="C",
         handle_missing="error",
         sparse_output=False,
-        n_jobs=None,
     ):
         self.n_knots = n_knots
         self.degree = degree
@@ -777,7 +766,6 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         self.order = order
         self.handle_missing = handle_missing
         self.sparse_output = sparse_output
-        self.n_jobs = n_jobs
 
     @staticmethod
     def _get_base_knot_positions(X, n_knots=10, knots="uniform", sample_weight=None):
@@ -1099,20 +1087,25 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
             return _align_api_if_sparse(XBS)
 
         XBS = np.empty((n_samples, n_features * n_cols), dtype=dtype, order=self.order)
-        # Threads are enough: SciPy and NumPy release the GIL where the time is
-        # spent.
-        n_jobs = effective_n_jobs(self.n_jobs)
+        # Python threads are enough: SciPy and NumPy release the GIL where the
+        # time is spent. Without the `out` argument, SciPy holds it.
+        n_threads = _openmp_effective_n_threads() if _DESIGN_MATRIX_HAS_OUT else 1
         max_batch_size = _SPLINE_MAX_BATCH_SIZE
         if _is_gil_enabled():
-            n_jobs = min(n_jobs, _SPLINE_MAX_THREADS_GIL)
+            n_threads = min(n_threads, _SPLINE_MAX_THREADS_GIL)
             max_batch_size = _SPLINE_MAX_BATCH_SIZE_GIL
         # Small inputs are split in smaller batches, to have work for a few
         # threads.
         batch_size = min(max(n_samples // 8, _SPLINE_MIN_BATCH_SIZE), max_batch_size)
-        Parallel(n_jobs=n_jobs, prefer="threads")(
-            delayed(transform_rows)(rows, XBS[rows])
-            for rows in gen_batches(n_samples, batch_size)
-        )
+        batches = list(gen_batches(n_samples, batch_size))
+        n_threads = min(n_threads, len(batches))
+        if n_threads <= 1:
+            for rows in batches:
+                transform_rows(rows, XBS[rows])
+        else:
+            Parallel(n_jobs=n_threads, prefer="threads")(
+                delayed(transform_rows)(rows, XBS[rows]) for rows in batches
+            )
         return XBS
 
     def _transform_feature(self, x, spl, out, *, n_ends, slopes):

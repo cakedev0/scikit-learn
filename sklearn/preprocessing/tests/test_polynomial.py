@@ -551,7 +551,7 @@ def test_spline_transformer_features_encoded_independently(
 )
 @pytest.mark.parametrize("include_bias", [True, False])
 @pytest.mark.parametrize("order", ["C", "F"])
-def test_spline_transformer_n_jobs(extrapolation, include_bias, order, monkeypatch):
+def test_spline_transformer_threads(extrapolation, include_bias, order, monkeypatch):
     """Check that the output doesn't depend on the number of threads."""
     # Several batches of samples, so that threads have something to share.
     for name in ("MIN_BATCH_SIZE", "MAX_BATCH_SIZE", "MAX_BATCH_SIZE_GIL"):
@@ -567,8 +567,12 @@ def test_spline_transformer_n_jobs(extrapolation, include_bias, order, monkeypat
         order=order,
         handle_missing="zeros",
     )
-    X_trans = SplineTransformer(**params).fit(X).transform(X_test)
-    X_trans_threads = SplineTransformer(n_jobs=4, **params).fit(X).transform(X_test)
+    splt = SplineTransformer(**params).fit(X)
+    n_threads = "sklearn.preprocessing._polynomial._openmp_effective_n_threads"
+    monkeypatch.setattr(n_threads, lambda: 1)
+    X_trans = splt.transform(X_test)
+    monkeypatch.setattr(n_threads, lambda: 4)
+    X_trans_threads = splt.transform(X_test)
     assert_array_equal(X_trans, X_trans_threads)
     assert X_trans_threads.flags[f"{order}_CONTIGUOUS"]
 
