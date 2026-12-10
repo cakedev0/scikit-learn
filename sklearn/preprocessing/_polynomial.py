@@ -12,6 +12,7 @@ from itertools import combinations_with_replacement as combinations_w_r
 from numbers import Integral
 
 import numpy as np
+from joblib import effective_n_jobs
 from scipy import sparse
 from scipy.interpolate import BSpline
 from scipy.special import comb
@@ -29,6 +30,7 @@ from sklearn.utils._array_api import (
     supported_float_dtypes,
 )
 from sklearn.utils._param_validation import Interval, StrOptions
+from sklearn.utils.fixes import _is_gil_enabled
 from sklearn.utils.parallel import Parallel, delayed
 from sklearn.utils.stats import _weighted_percentile
 from sklearn.utils.validation import (
@@ -43,9 +45,16 @@ from sklearn.utils.validation import (
 # holding the GIL, in recent SciPy versions only.
 _DESIGN_MATRIX_HAS_OUT = "out" in inspect.signature(BSpline.design_matrix).parameters
 
-# Number of samples transformed at once: small enough for the output of one
-# feature to stay in the CPU cache, large enough to amortize the Python calls.
-_SPLINE_BATCH_SIZE = 8192
+# Bounds on the number of samples transformed at once: small enough for the
+# output of one feature to stay in the CPU cache, large enough to amortize the
+# Python calls.
+_SPLINE_MIN_BATCH_SIZE = 8192
+_SPLINE_MAX_BATCH_SIZE = 16384
+# With the GIL, the threads compete for it between the NumPy and SciPy calls:
+# what is lost grows with the number of calls and with the number of threads,
+# up to being slower than one thread.
+_SPLINE_MAX_BATCH_SIZE_GIL = 32768
+_SPLINE_MAX_THREADS_GIL = 8
 
 __all__ = [
     "PolynomialFeatures",
@@ -676,7 +685,8 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         Number of threads used by `transform` for the dense output. ``None``
         means 1 unless in a :obj:`joblib.parallel_backend` context. ``-1``
         means using all processors. See :term:`Glossary <n_jobs>` for more
-        details.
+        details. With the GIL enabled, at most 8 threads are used: more threads
+        make `transform` slower.
 
         .. versionadded:: 1.10
 
@@ -1091,9 +1101,17 @@ class SplineTransformer(TransformerMixin, BaseEstimator):
         XBS = np.empty((n_samples, n_features * n_cols), dtype=dtype, order=self.order)
         # Threads are enough: SciPy and NumPy release the GIL where the time is
         # spent.
-        Parallel(n_jobs=self.n_jobs, prefer="threads")(
+        n_jobs = effective_n_jobs(self.n_jobs)
+        max_batch_size = _SPLINE_MAX_BATCH_SIZE
+        if _is_gil_enabled():
+            n_jobs = min(n_jobs, _SPLINE_MAX_THREADS_GIL)
+            max_batch_size = _SPLINE_MAX_BATCH_SIZE_GIL
+        # Small inputs are split in smaller batches, to have work for a few
+        # threads.
+        batch_size = min(max(n_samples // 8, _SPLINE_MIN_BATCH_SIZE), max_batch_size)
+        Parallel(n_jobs=n_jobs, prefer="threads")(
             delayed(transform_rows)(rows, XBS[rows])
-            for rows in gen_batches(n_samples, _SPLINE_BATCH_SIZE)
+            for rows in gen_batches(n_samples, batch_size)
         )
         return XBS
 

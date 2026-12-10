@@ -554,7 +554,8 @@ def test_spline_transformer_features_encoded_independently(
 def test_spline_transformer_n_jobs(extrapolation, include_bias, order, monkeypatch):
     """Check that the output doesn't depend on the number of threads."""
     # Several batches of samples, so that threads have something to share.
-    monkeypatch.setattr("sklearn.preprocessing._polynomial._SPLINE_BATCH_SIZE", 50)
+    for name in ("MIN_BATCH_SIZE", "MAX_BATCH_SIZE", "MAX_BATCH_SIZE_GIL"):
+        monkeypatch.setattr(f"sklearn.preprocessing._polynomial._SPLINE_{name}", 50)
     rng = np.random.RandomState(0)
     X = rng.randn(300, 3)
     X_test = 2 * rng.randn(500, 3)
