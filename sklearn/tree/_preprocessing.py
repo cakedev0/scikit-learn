@@ -10,7 +10,9 @@ from sklearn.base import is_classifier
 from sklearn.preprocessing import OrdinalEncoder
 from sklearn.utils import _safe_indexing
 from sklearn.utils._missing import is_scalar_nan
+from sklearn.utils._openmp_helpers import _openmp_effective_n_threads
 from sklearn.utils.multiclass import check_classification_targets
+from sklearn.utils.parallel import Parallel, delayed
 from sklearn.utils.validation import (
     _check_categorical_features,
     _check_n_features,
@@ -291,6 +293,14 @@ class _RankEncoding:
         self.uniques_offset = uniques_offset
 
 
+# Below this number of values to encode, encoding features in parallel threads
+# is not worth its overhead.
+_MIN_VALUES_FOR_PARALLEL_ENCODING = 1_000_000
+# Encoding a feature is a short task (a few ms for 100k values): with more
+# threads, starting and dispatching to them costs more than it saves.
+_MAX_ENCODING_THREADS = 8
+
+
 def _rank_encode(X, n_categories):
     """Rank-encode the numerical features of a dense X.
 
@@ -313,9 +323,23 @@ def _rank_encode(X, n_categories):
     n_uniques = np.zeros(n_features, dtype=np.intp)
     all_uniques = []
 
-    for j in np.flatnonzero(np.asarray(n_categories) < 0):
-        # NaNs are sorted last and collapsed into a single unique value.
-        uniques, inverse = np.unique(X[:, j], return_inverse=True)
+    numerical_features = np.flatnonzero(np.asarray(n_categories) < 0)
+    # np.unique sorts with the GIL released.
+    n_threads = (
+        min(
+            _openmp_effective_n_threads(),
+            _MAX_ENCODING_THREADS,
+            numerical_features.shape[0],
+        )
+        if n_samples * numerical_features.shape[0] >= _MIN_VALUES_FOR_PARALLEL_ENCODING
+        else 1
+    )
+    # NaNs are sorted last and collapsed into a single unique value.
+    encoded_features = Parallel(n_jobs=n_threads, prefer="threads")(
+        delayed(np.unique)(X[:, j], return_inverse=True) for j in numerical_features
+    )
+
+    for j, (uniques, inverse) in zip(numerical_features, encoded_features):
         codes[:, j] = inverse.reshape(-1)
         max_code[j] = uniques.shape[0] - 1
         n_uniques[j] = uniques.shape[0]
