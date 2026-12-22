@@ -126,7 +126,23 @@ cdef class DensePartitioner:
     cdef intp_t[::1] sorted_cat
     cdef intp_t[::1] offsets
 
+    # Rank encoding of the numerical features (see `_RankEncoding`), to sort
+    # samples by radix sort.
+    cdef bint has_rank_encoding
+    cdef const uint32_t[::1, :] codes
+    cdef const intp_t[::1] max_code
+    cdef const float32_t[::1] uniques
+    cdef const intp_t[::1] uniques_offset
+    # Buffers for the radix sort.
+    cdef uint32_t[::1] node_codes
+    cdef uint32_t[::1] node_codes_buffer
+    cdef intp_t[::1] samples_buffer
+    cdef intp_t[::1] radix_counts
+
     cdef bint sort_samples_and_feature_values(
+        self, intp_t current_feature
+    ) noexcept nogil
+    cdef bint radix_sort_samples_and_feature_values(
         self, intp_t current_feature
     ) noexcept nogil
     cdef void shift_missing_to_the_left(self) noexcept nogil

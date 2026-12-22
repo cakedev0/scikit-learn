@@ -700,6 +700,9 @@ class BaseGradientBoosting(_TreeInputValidationMixin, BaseEnsemble, metaclass=AB
         else:
             X_train, y_train, sample_weight_train = X, y, sample_weight
             X_val = y_val = sample_weight_val = None
+        # After the early stopping split, so that trees get the rank encoding of
+        # X_train.
+        fit_kwargs["rank_encoding"] = self._get_rank_encoding(X_train)
 
         n_samples = X_train.shape[0]
 
