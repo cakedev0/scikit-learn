@@ -12,7 +12,6 @@ from functools import partial
 from itertools import chain
 from numbers import Integral, Real
 
-import narwhals.stable.v2 as nw
 import numpy as np
 from scipy import sparse
 
@@ -32,6 +31,7 @@ from sklearn.utils._set_output import (
     _get_output_config,
     _safe_set_output,
 )
+from sklearn.utils._sparse import _issparse
 from sklearn.utils._tags import get_tags
 from sklearn.utils.metadata_routing import (
     MetadataRouter,
@@ -46,6 +46,7 @@ from sklearn.utils.validation import (
     _check_n_features,
     _get_feature_names,
     _num_samples,
+    _nw_is_into_dataframe,
     check_array,
     check_is_fitted,
     validate_data,
@@ -740,9 +741,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
             )
         ]
         for Xs, name in zip(result, names):
-            if not (
-                getattr(Xs, "ndim", 0) == 2 or nw.dependencies.is_into_dataframe(Xs)
-            ):
+            if not (getattr(Xs, "ndim", 0) == 2 or _nw_is_into_dataframe(Xs)):
                 raise ValueError(
                     f"The output of the '{name}' transformer should be 2D (numpy "
                     "array, scipy sparse array, dataframe)."
@@ -986,10 +985,8 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
         Xs, transformers = zip(*result)
 
         # determine if concatenated output will be sparse or not
-        if any(sparse.issparse(X) for X in Xs):
-            nnz = sum(
-                X.nnz if sparse.issparse(X) else X.shape[0] * X.shape[1] for X in Xs
-            )
+        if any(_issparse(X) for X in Xs):
+            nnz = sum(X.nnz if _issparse(X) else X.shape[0] * X.shape[1] for X in Xs)
             total = sum(X.shape[0] * X.shape[1] for X in Xs)
             density = nnz / total
             self.sparse_output_ = density < self.sparse_threshold
@@ -1038,7 +1035,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
         # were not present in fit time, and the order of the columns doesn't
         # matter.
         fit_dataframe_and_transform_dataframe = hasattr(self, "feature_names_in_") and (
-            nw.dependencies.is_into_dataframe(X)
+            _nw_is_into_dataframe(X)
         )
 
         n_samples = _num_samples(X)
@@ -1113,7 +1110,7 @@ class ColumnTransformer(TransformerMixin, _BaseComposition):
 
             return sparse.hstack(converted_Xs).tocsr()
         else:
-            Xs = [f.toarray() if sparse.issparse(f) else f for f in Xs]
+            Xs = [f.toarray() if _issparse(f) else f for f in Xs]
             adapter = _get_container_adapter("transform", self)
             if adapter and all(adapter.is_supported_container(X) for X in Xs):
                 # Store feature names out of transformers in case they don't implement
@@ -1263,8 +1260,8 @@ def _check_X(X):
     """Use check_array only when necessary, e.g. on lists and other non-array-likes."""
     if (
         (hasattr(X, "__array__") and hasattr(X, "shape"))
-        or nw.dependencies.is_into_dataframe(X)
-        or sparse.issparse(X)
+        or _nw_is_into_dataframe(X)
+        or _issparse(X)
     ):
         return X
     return check_array(X, ensure_all_finite="allow-nan", dtype=object)

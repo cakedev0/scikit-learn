@@ -4,12 +4,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import numpy as np
-from scipy.sparse import issparse
 
 from sklearn.base import is_classifier
 from sklearn.preprocessing import OrdinalEncoder
 from sklearn.utils import _safe_indexing
 from sklearn.utils._missing import is_scalar_nan
+from sklearn.utils._sparse import _issparse
 from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.validation import (
     _check_categorical_features,
@@ -63,7 +63,7 @@ class _CategoricalEncodingMixin:
         if encoder is None:
             return X
 
-        if issparse(X):
+        if _issparse(X):
             raise NotImplementedError(
                 "Categorical features not supported with sparse inputs"
             )
@@ -184,7 +184,7 @@ class _TreeInputValidationMixin(_CategoricalEncodingMixin):
             The `missing_values_in_feature_mask` and `categorical_counts`
             arguments of `_fit_validated`. Only returned at fit time.
         """
-        if check_input and reset and issparse(y):
+        if check_input and reset and _issparse(y):
             raise ValueError("sparse multilabel-indicator for y is not supported.")
         X = self._validate_X(
             X,
@@ -197,11 +197,11 @@ class _TreeInputValidationMixin(_CategoricalEncodingMixin):
             accept_sparse="csc" if reset else "csr",
             ensure_all_finite=(
                 "allow-nan"
-                if not issparse(X) and self.__sklearn_tags__().input_tags.allow_nan
+                if not _issparse(X) and self.__sklearn_tags__().input_tags.allow_nan
                 else True
             ),
         )
-        if check_input and issparse(X):
+        if check_input and _issparse(X):
             if X.indices.dtype != np.intc or X.indptr.dtype != np.intc:
                 raise ValueError("No support for np.int64 index based sparse matrices")
             if reset:

@@ -7,14 +7,12 @@ randomized trees. Single and multi-output problems are both handled.
 # SPDX-License-Identifier: BSD-3-Clause
 
 import copy
-import numbers
 import warnings
 from abc import ABCMeta, abstractmethod
 from math import ceil
 from numbers import Integral, Real
 
 import numpy as np
-from scipy.sparse import issparse
 
 from sklearn.base import (
     BaseEstimator,
@@ -43,7 +41,8 @@ from sklearn.utils import (
     metadata_routing,
 )
 from sklearn.utils._param_validation import Hidden, Interval, RealNotInt, StrOptions
-from sklearn.utils.validation import check_is_fitted
+from sklearn.utils._sparse import _issparse
+from sklearn.utils.validation import _is_integral, check_is_fitted
 
 __all__ = [
     "DecisionTreeClassifier",
@@ -189,7 +188,13 @@ class BaseDecisionTree(
         return self.tree_.n_leaves
 
     def _fit_validated(
-        self, X, y, sample_weight, missing_values_in_feature_mask, categorical_counts
+        self,
+        X,
+        y,
+        sample_weight,
+        missing_values_in_feature_mask,
+        categorical_counts,
+        random_state=None,
     ):
         """Build the tree from validated X, with categorical features encoded.
 
@@ -214,8 +219,13 @@ class BaseDecisionTree(
         categorical_counts : ndarray of shape (n_features,)
             Number of categories of each categorical feature, -1 for numerical
             features.
+
+        random_state : RandomState instance, default=None
+            Instance to draw from, already seeded from `self.random_state`. If
+            None, it is created from `self.random_state`.
         """
-        random_state = check_random_state(self.random_state)
+        if random_state is None:
+            random_state = check_random_state(self.random_state)
         is_categorical = categorical_counts >= 0
         has_categorical = bool(np.any(is_categorical))
         self.is_categorical_ = is_categorical if has_categorical else None
@@ -262,12 +272,12 @@ class BaseDecisionTree(
 
         max_depth = np.iinfo(np.int32).max if self.max_depth is None else self.max_depth
 
-        if isinstance(self.min_samples_leaf, numbers.Integral):
+        if _is_integral(self.min_samples_leaf):
             min_samples_leaf = self.min_samples_leaf
         else:  # float
             min_samples_leaf = ceil(self.min_samples_leaf * n_samples)
 
-        if isinstance(self.min_samples_split, numbers.Integral):
+        if _is_integral(self.min_samples_split):
             min_samples_split = self.min_samples_split
         else:  # float
             min_samples_split = ceil(self.min_samples_split * n_samples)
@@ -282,7 +292,7 @@ class BaseDecisionTree(
                 max_features = max(1, int(np.log2(self.n_features_in_)))
         elif self.max_features is None:
             max_features = self.n_features_in_
-        elif isinstance(self.max_features, numbers.Integral):
+        elif _is_integral(self.max_features):
             max_features = self.max_features
         else:  # float
             if self.max_features > 0.0:
@@ -422,7 +432,7 @@ class BaseDecisionTree(
                     "with criterion='absolute_error'."
                 )
 
-        SPLITTERS = SPARSE_SPLITTERS if issparse(X) else DENSE_SPLITTERS
+        SPLITTERS = SPARSE_SPLITTERS if _issparse(X) else DENSE_SPLITTERS
         splitter = SPLITTERS[self.splitter](
             criterion,
             self.max_features_,
