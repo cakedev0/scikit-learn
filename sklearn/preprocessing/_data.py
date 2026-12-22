@@ -54,7 +54,7 @@ from sklearn.utils.sparsefuncs_fast import (
     inplace_csr_row_normalize_l1,
     inplace_csr_row_normalize_l2,
 )
-from sklearn.utils.stats import _weighted_percentile
+from sklearn.utils.stats import _percentile_columns
 from sklearn.utils.validation import (
     FLOAT_DTYPES,
     _check_sample_weight,
@@ -2824,21 +2824,9 @@ class QuantileTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator)
             # in subsequent quantile estimation.
             sample_weight = None
 
-        if sample_weight is not None:
-            self.quantiles_ = _weighted_percentile(
-                X,
-                sample_weight=sample_weight,
-                percentile_rank=references,
-                average=True,
-            )
-            self.quantiles_ = np.asarray(self.quantiles_).T
-        else:
-            self.quantiles_ = np.nanpercentile(
-                X,
-                references,
-                method="averaged_inverted_cdf",
-                axis=0,
-            )
+        self.quantiles_ = _percentile_columns(
+            X, references, sample_weight, average=True
+        ).T
 
     def _sparse_fit(self, X, random_state):
         """Compute percentiles for sparse matrices.

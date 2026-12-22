@@ -3,6 +3,7 @@
 
 
 import warnings
+from functools import partial
 from numbers import Integral
 
 import numpy as np
@@ -11,7 +12,7 @@ from sklearn.base import BaseEstimator, TransformerMixin, _fit_context
 from sklearn.preprocessing._encoders import OneHotEncoder
 from sklearn.utils import resample
 from sklearn.utils._param_validation import Interval, Options, StrOptions
-from sklearn.utils.stats import _weighted_percentile
+from sklearn.utils.stats import _map_columns, _percentile_1d_sorted, _sort_1d
 from sklearn.utils.validation import (
     _check_feature_names_in,
     _check_sample_weight,
@@ -19,6 +20,31 @@ from sklearn.utils.validation import (
     check_is_fitted,
     validate_data,
 )
+
+
+def _quantile_bin_edges(column, feature_idx, *, n_bins, sample_weight, quantile_method):
+    """Compute the bin edges of a feature with the quantile strategy."""
+    percentile_levels = np.linspace(0, 100, n_bins[feature_idx] + 1)
+    if quantile_method not in ("inverted_cdf", "averaged_inverted_cdf"):
+        # These methods are only supported without sample weights.
+        return np.asarray(
+            np.percentile(column, percentile_levels, method=quantile_method),
+            dtype=np.float64,
+        )
+
+    if column.dtype.kind != "f":
+        column = column.astype(np.float64)
+    column, sorted_weight = _sort_1d(column, sample_weight)
+    if column.shape[0] == 0:
+        # All the samples have a zero weight.
+        return np.full(percentile_levels.shape[0], np.nan, dtype=column.dtype)
+    edges = _percentile_1d_sorted(
+        column,
+        percentile_levels,
+        sorted_weight,
+        average=quantile_method == "averaged_inverted_cdf",
+    )
+    return edges.astype(np.float64) if sample_weight is None else edges
 
 
 class KBinsDiscretizer(TransformerMixin, BaseEstimator):
@@ -316,6 +342,17 @@ class KBinsDiscretizer(TransformerMixin, BaseEstimator):
             # new array.
             nnz_weight_mask = slice(None)
 
+        if self.strategy == "quantile":
+            quantile_bin_edges = _map_columns(
+                partial(
+                    _quantile_bin_edges,
+                    n_bins=n_bins,
+                    sample_weight=sample_weight,
+                    quantile_method=quantile_method,
+                ),
+                X,
+            )
+
         for jj in range(n_features):
             column = X[:, jj]
             col_min = column[nnz_weight_mask].min()
@@ -333,27 +370,7 @@ class KBinsDiscretizer(TransformerMixin, BaseEstimator):
                 bin_edges[jj] = np.linspace(col_min, col_max, n_bins[jj] + 1)
 
             elif self.strategy == "quantile":
-                percentile_levels = np.linspace(0, 100, n_bins[jj] + 1)
-
-                # method="linear" is the implicit default for any numpy
-                # version. So we keep it version independent in that case by
-                # using an empty param dict.
-                percentile_kwargs = {}
-                if quantile_method != "linear" and sample_weight is None:
-                    percentile_kwargs["method"] = quantile_method
-
-                if sample_weight is None:
-                    bin_edges[jj] = np.asarray(
-                        np.percentile(column, percentile_levels, **percentile_kwargs),
-                        dtype=np.float64,
-                    )
-                else:
-                    average = (
-                        True if quantile_method == "averaged_inverted_cdf" else False
-                    )
-                    bin_edges[jj] = _weighted_percentile(
-                        column, sample_weight, percentile_levels, average=average
-                    )
+                bin_edges[jj] = quantile_bin_edges[jj]
             elif self.strategy == "kmeans":
                 from sklearn.cluster import KMeans  # fixes import loops
 
