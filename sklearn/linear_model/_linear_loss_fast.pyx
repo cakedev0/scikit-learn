@@ -31,6 +31,10 @@ def _get_block_size(int n_features, int itemsize):
     return min(max(BLOCK_BYTES // (max(n_features, 1) * itemsize), 64), 1024)
 
 
+# TODO: replace _raw_prediction_block and _add_gradient_block by _gemv when the minimum
+# supported version of scipy bundles an OpenBLAS with
+# https://github.com/OpenMathLib/OpenBLAS/pull/6105. Before it, each call to gemv takes
+# a global lock, which is slow when many threads call it on small blocks.
 cdef inline void _raw_prediction_block(
     const floating* X,
     int n_samples,
