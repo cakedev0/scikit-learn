@@ -10,6 +10,14 @@ py.extension_module(
   install: true
 )
 
+py.extension_module(
+  '_linear_loss_fast',
+  [cython_gen.process('_linear_loss_fast.pyx'), utils_cython_tree],
+  dependencies: [openmp_dep],
+  subdir: 'sklearn/linear_model',
+  install: true
+)
+
 name_list = ['_sgd_fast', '_sag_fast']
 
 foreach name: name_list

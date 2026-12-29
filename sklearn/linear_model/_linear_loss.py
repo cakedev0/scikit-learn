@@ -10,7 +10,12 @@ import warnings
 import numpy as np
 from scipy import sparse
 
+from sklearn._loss.loss import HalfBinomialLoss, HalfMultinomialLoss
 from sklearn.externals import array_api_compat
+from sklearn.linear_model._linear_loss_fast import (
+    half_binomial_loss_gradient,
+    half_multinomial_loss_gradient,
+)
 from sklearn.utils._array_api import (
     _is_numpy_namespace,
     _ravel,
@@ -333,6 +338,54 @@ class LinearModelLoss:
             loss += self.l2_penalty(weights, l2_reg_strength)
         return loss
 
+    @staticmethod
+    def supports_threaded_loss_gradient(X):
+        """Whether `loss_gradient` has a multi-threaded implementation for X.
+
+        It only exists for the half binomial and multinomial losses.
+        """
+        return (
+            isinstance(X, np.ndarray)
+            and X.dtype in (np.float32, np.float64)
+            and X.flags.c_contiguous
+            and X.shape[1] > 0
+        )
+
+    def _threaded_loss_gradient(
+        self, coef, X, y, sample_weight, l2_reg_strength, n_threads
+    ):
+        n_features = X.shape[1]
+        weights, intercept = self.weight_intercept(coef)
+        y = np.ascontiguousarray(y, dtype=X.dtype)
+        sw_sum = X.shape[0]
+        if sample_weight is not None:
+            sample_weight = np.ascontiguousarray(sample_weight, dtype=X.dtype)
+            sw_sum = np.sum(sample_weight)
+
+        X_weights = np.ascontiguousarray(weights, dtype=X.dtype)
+        if self.base_loss.is_multiclass:
+            intercept = np.ascontiguousarray(
+                np.broadcast_to(intercept, self.base_loss.n_classes), dtype=np.float64
+            )
+            loss, grad = half_multinomial_loss_gradient(
+                X, y, sample_weight, X_weights, intercept, n_threads
+            )
+        else:
+            loss, grad = half_binomial_loss_gradient(
+                X, y, sample_weight, X_weights, intercept, n_threads
+            )
+
+        loss = float(loss / sw_sum)
+        grad /= sw_sum
+        if l2_reg_strength > 0:
+            loss += self.l2_penalty(weights, l2_reg_strength)
+            grad[..., :n_features] += l2_reg_strength * weights
+        if not self.fit_intercept:
+            grad = grad[..., :n_features]
+        if self.base_loss.is_multiclass:
+            grad = grad.ravel(order="F") if coef.ndim == 1 else np.asfortranarray(grad)
+        return loss, grad.astype(weights.dtype, copy=False)
+
     def loss_gradient(
         self,
         coef,
@@ -364,7 +417,9 @@ class LinearModelLoss:
         l2_reg_strength : float, default=0.0
             L2 regularization strength
         n_threads : int, default=1
-            Number of OpenMP threads to use.
+            Number of OpenMP threads to use. If larger than 1 and supported (see
+            `supports_threaded_loss_gradient`), the products with X are part of the
+            OpenMP loop. For multiclass losses, limit BLAS to 1 thread in this case.
         raw_prediction : C-contiguous array of shape (n_samples,) or array of \
             shape (n_samples, n_classes)
             Raw prediction values (in link space). If provided, these are used. If
@@ -378,6 +433,17 @@ class LinearModelLoss:
         gradient : ndarray of shape coef.shape
              The gradient of the loss.
         """
+        if (
+            n_threads > 1
+            and raw_prediction is None
+            and l1_reg_strength == 0
+            and type(self.base_loss) in (HalfBinomialLoss, HalfMultinomialLoss)
+            and self.supports_threaded_loss_gradient(X)
+        ):
+            return self._threaded_loss_gradient(
+                coef, X, y, sample_weight, l2_reg_strength, n_threads
+            )
+
         (n_samples, n_features), n_classes = X.shape, self.base_loss.n_classes
         n_dof = n_features + int(self.fit_intercept)
 
