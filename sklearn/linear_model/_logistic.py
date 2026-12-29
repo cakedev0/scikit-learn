@@ -57,6 +57,7 @@ from sklearn.utils._array_api import (
     size,
 )
 from sklearn.utils._indexing import _array_indexing
+from sklearn.utils._openmp_helpers import _openmp_effective_n_threads
 from sklearn.utils._param_validation import Hidden, Interval, StrOptions
 from sklearn.utils.deprecation import deprecated
 from sklearn.utils.extmath import softmax
@@ -76,7 +77,7 @@ from sklearn.utils.metadata_routing import (
 )
 from sklearn.utils.multiclass import check_classification_targets
 from sklearn.utils.optimize import _check_optimize_result, _newton_cg
-from sklearn.utils.parallel import Parallel, delayed
+from sklearn.utils.parallel import Parallel, _get_threadpool_controller, delayed
 from sklearn.utils.validation import (
     _check_method_params,
     _check_sample_weight,
@@ -86,6 +87,9 @@ from sklearn.utils.validation import (
     check_is_fitted,
     validate_data,
 )
+
+# Minimum cost per thread for multi-threading in lbfgs, see `_get_lbfgs_n_threads`.
+MIN_LBFGS_COST_PER_THREAD = 2**15
 
 _LOGISTIC_SOLVER_CONVERGENCE_MSG = (
     "Please also refer to the documentation for alternative solver options:\n"
@@ -278,6 +282,24 @@ def _compute_coef_intercept(
             intercept = xp.zeros(n_classes, dtype=dtype, device=device)
 
     return coef, intercept
+
+
+def _get_lbfgs_n_threads(X, n_classes):
+    """Number of threads of `LinearModelLoss.loss_gradient` for solver="lbfgs"."""
+    if not LinearModelLoss.supports_threaded_loss_gradient(X):
+        return 1
+
+    n_threads = _openmp_effective_n_threads()
+    n_samples, n_features = X.shape
+    n_raw_predictions = 1 if n_classes <= 2 else n_classes
+    if n_classes > 2:
+        # OpenBLAS can crash with more than 64 concurrent callers, see
+        # https://github.com/OpenMathLib/OpenBLAS/issues/5958
+        n_threads = min(n_threads, 64)
+    # Rough cost of one evaluation, in multiply-adds: exp and log cost ~20 of them.
+    cost = n_samples * n_raw_predictions * (n_features + 20)
+    # Waking up the threads costs more than the evaluation itself on small data.
+    return n_threads if cost >= MIN_LBFGS_COST_PER_THREAD * n_threads else 1
 
 
 def _logistic_regression_path(
@@ -661,21 +683,26 @@ def _logistic_regression_path(
             iprint = [-1, 50, 1, 100, 101][
                 np.searchsorted(np.array([0, 1, 2, 3]), verbose)
             ]
-            opt_res = optimize.minimize(
-                func,
-                w0,
-                method="L-BFGS-B",
-                jac=True,
-                args=(X, y, sample_weight, 0, l2_reg_strength, n_threads),
-                options={
-                    "maxiter": max_iter,
-                    "maxls": 50,  # default is 20
-                    "gtol": tol,
-                    "ftol": 64 * np.finfo(float).eps,
-                    **_get_additional_lbfgs_options_dict("iprint", iprint),
-                },
-                callback=lbfgs_bridge,
-            )
+            # The threads of the loss call BLAS on blocks of samples: BLAS threads would
+            # compete with them.
+            with _get_threadpool_controller().limit(
+                limits="sequential_blas_under_openmp" if n_threads > 1 else None
+            ):
+                opt_res = optimize.minimize(
+                    func,
+                    w0,
+                    method="L-BFGS-B",
+                    jac=True,
+                    args=(X, y, sample_weight, 0, l2_reg_strength, n_threads),
+                    options={
+                        "maxiter": max_iter,
+                        "maxls": 50,  # default is 20
+                        "gtol": tol,
+                        "ftol": 64 * np.finfo(float).eps,
+                        **_get_additional_lbfgs_options_dict("iprint", iprint),
+                    },
+                    callback=lbfgs_bridge,
+                )
             if lbfgs_bridge is not None and lbfgs_bridge.stopped_by_callback:
                 # Stopping the fit is requested by the user through a callback, e.g.
                 # to implement early stopping, so it is not a convergence failure and
@@ -1704,9 +1731,12 @@ class LogisticRegression(
                     [warm_start_coef, intercept_np[:, None]], axis=1
                 )
 
-        # TODO: enable multi-threading if benchmarks show a positive effect,
+        # TODO: enable multi-threading for the other solvers if benchmarks show a
+        # positive effect,
         # see https://github.com/scikit-learn/scikit-learn/issues/32162
         n_threads = 1
+        if self.solver_ == "lbfgs":
+            n_threads = _get_lbfgs_n_threads(X, n_classes=size(self.classes_))
 
         coefs, _, _, n_iter = _logistic_regression_path(
             X,

@@ -10,6 +10,7 @@ import pytest
 from numpy.testing import assert_allclose
 from scipy import linalg, optimize
 from scipy.special import logit
+from threadpoolctl import threadpool_limits
 
 from sklearn import config_context
 from sklearn._loss.loss import (
@@ -399,6 +400,47 @@ def test_gradients_hessians_numerically(
     d_grad -= d_grad.mean(axis=0)
     approx_hess_col = linalg.lstsq(d_x[:, np.newaxis], d_grad)[0].ravel()
     assert_allclose(approx_hess_col, hess_col, rtol=1e-3)
+
+
+@pytest.mark.parametrize("base_loss", [HalfBinomialLoss, HalfMultinomialLoss])
+@pytest.mark.parametrize("fit_intercept", [False, True])
+@pytest.mark.parametrize("sample_weight", [None, "range"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("n_samples", [3, 1024, 2051])
+def test_loss_gradient_threaded(
+    base_loss, fit_intercept, sample_weight, dtype, n_samples, global_random_seed
+):
+    """Check that loss_gradient is the same with several threads and with one.
+
+    With n_threads > 1, C-contiguous arrays are processed by blocks of at most 1024
+    samples.
+    """
+    loss = LinearModelLoss(base_loss=base_loss(), fit_intercept=fit_intercept)
+    X, y, coef = random_X_y_coef(
+        linear_model_loss=loss,
+        n_samples=n_samples,
+        n_features=7,
+        seed=global_random_seed,
+    )
+    # Large raw predictions, to cover the tails of exp and log.
+    X = np.ascontiguousarray(X, dtype=dtype) * 100
+    y = y.astype(dtype)
+    if sample_weight == "range":
+        sample_weight = np.linspace(1, y.shape[0], num=y.shape[0], dtype=dtype)
+    assert loss.supports_threaded_loss_gradient(X)
+
+    params = dict(X=X, y=y, sample_weight=sample_weight, l2_reg_strength=0.1)
+    if base_loss is HalfMultinomialLoss:
+        coef = coef.ravel(order="F")  # as in the lbfgs solver
+    with threadpool_limits(limits=1, user_api="blas"):
+        l_threaded, g_threaded = loss.loss_gradient(coef, n_threads=3, **params)
+    l, g = loss.loss_gradient(coef, n_threads=1, **params)
+
+    rtol = 1e-4 if dtype == np.float32 else 1e-10
+    assert l_threaded == pytest.approx(l, rel=rtol)
+    assert g_threaded.shape == g.shape
+    assert g_threaded.dtype == g.dtype
+    assert_allclose(g_threaded, g, rtol=rtol, atol=rtol * np.abs(g).max())
 
 
 @pytest.mark.parametrize("fit_intercept", [False, True])
