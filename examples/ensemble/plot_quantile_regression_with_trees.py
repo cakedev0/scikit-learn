@@ -4,15 +4,15 @@ Prediction intervals from regression trees
 ==========================================
 
 This example shows how quantile regression can be used to create prediction
-intervals with :class:`~sklearn.ensemble.GradientBoostingRegressor`. The
-last part shows how the same idea applies to
+intervals with :class:`~sklearn.ensemble.HistGradientBoostingRegressor`, and how to
+tune them to reach a given coverage. The last part shows how the same idea applies to
 :class:`~sklearn.ensemble.RandomForestRegressor` and how, for forests, the
 calibration of the resulting interval is especially sensitive to the
-tree-growth parameters.
+size of the leaves.
 
 See :ref:`sphx_glr_auto_examples_ensemble_plot_hgbt_regression.py` for an
 example showcasing some other features of
-:class:`~ensemble.HistGradientBoostingRegressor`.
+:class:`~sklearn.ensemble.HistGradientBoostingRegressor`.
 
 """
 
@@ -59,45 +59,45 @@ X_train, X_test, y_train, y_test = train_test_split(X, y, random_state=0)
 # --------------------------------------------------------
 #
 # With ``loss="quantile"``, a gradient boosting model minimizes the pinball loss
-# to predict a single quantile, whose level is set by the ``alpha`` parameter. We
-# therefore fit one model per level: `alpha=0.05`, `alpha=0.5` and `alpha=0.95`.
+# to predict a single quantile, whose level is set by the ``quantile`` parameter. We
+# therefore fit one model per level: 0.05, 0.5 and 0.95.
 # In each model, the trees are fitted sequentially: each leaf holds the quantile
 # of the residuals of the previous trees, for the training samples that reach it.
 #
-# The models obtained for `alpha=0.05` and `alpha=0.95` produce a 90% coverage
-# interval (95% - 5% = 90%).
+# The models obtained for `quantile=0.05` and `quantile=0.95` produce a 90%
+# coverage interval (95% - 5% = 90%).
 #
-# The model trained with `alpha=0.5` produces a regression of the median: on
+# The model trained with `quantile=0.5` produces a regression of the median: on
 # average, there should be the same number of target observations above and
 # below the predicted values.
 #
 # We set `min_samples_leaf=40`: about 2 of the 40 samples of a leaf are then
 # expected below its 5% quantile (or above its 95% quantile), so the value of the
 # leaf does not only depend on its most extreme sample.
-from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.metrics import mean_pinball_loss, mean_squared_error
 
 all_models = {}
 common_params = dict(
     learning_rate=0.05,
-    n_estimators=200,
-    max_depth=2,
+    max_iter=200,
     min_samples_leaf=40,
 )
-for alpha in [0.05, 0.5, 0.95]:
-    gbr = GradientBoostingRegressor(loss="quantile", alpha=alpha, **common_params)
-    all_models["q %1.2f" % alpha] = gbr.fit(X_train, y_train)
+for quantile in [0.05, 0.5, 0.95]:
+    hgbr = HistGradientBoostingRegressor(
+        loss="quantile", quantile=quantile, **common_params
+    )
+    all_models["q %1.2f" % quantile] = hgbr.fit(X_train, y_train)
 
 # %%
-# Notice that :class:`~sklearn.ensemble.HistGradientBoostingRegressor` is much
-# faster than :class:`~sklearn.ensemble.GradientBoostingRegressor` starting with
-# intermediate datasets (`n_samples >= 10_000`), which is not the case of the
-# present example.
+# Notice that :class:`~sklearn.ensemble.GradientBoostingRegressor` also supports
+# ``loss="quantile"``, with the level set by its ``alpha`` parameter. However, it is
+# much slower on large datasets.
 #
 # For the sake of comparison, we also fit a baseline model trained with the
 # usual (mean) squared error (MSE).
-gbr_ls = GradientBoostingRegressor(loss="squared_error", **common_params)
-all_models["mse"] = gbr_ls.fit(X_train, y_train)
+hgbr_ls = HistGradientBoostingRegressor(loss="squared_error", **common_params)
+all_models["mse"] = hgbr_ls.fit(X_train, y_train)
 
 # %%
 # Create an evenly spaced evaluation set of input values spanning the [0, 10]
@@ -117,6 +117,7 @@ y_med = all_models["q 0.50"].predict(x_plot)
 
 fig = plt.figure(figsize=(10, 10))
 plt.plot(x_plot, f(x_plot), "black", linewidth=3, label=r"$f(x) = x\,\sin(x)$")
+plt.plot(X_train, y_train, ".", color="gray", markersize=5, label="Training samples")
 plt.plot(X_test, y_test, "b.", markersize=10, label="Test observations")
 plt.plot(x_plot, y_med, "tab:orange", linewidth=3, label="Predicted median")
 plt.plot(x_plot, y_pred, "tab:green", linewidth=3, label="Predicted mean")
@@ -125,7 +126,7 @@ plt.fill_between(
 )
 plt.xlabel("$x$")
 plt.ylabel("$f(x)$")
-plt.ylim(-10, 25)
+plt.ylim(-10, 42)
 plt.legend(loc="upper left")
 plt.show()
 
@@ -135,10 +136,9 @@ plt.show()
 # values (large outliers). The median estimate also seems to be smoother
 # because of its natural robustness to outliers.
 #
-# Also observe that the inductive bias of gradient boosting trees is
-# unfortunately preventing our 0.05 quantile to fully capture the sinoisoidal
-# shape of the signal, in particular around x=8. Tuning hyper-parameters can
-# reduce this effect as shown later in this notebook.
+# Also observe that the upper bound of the interval is irregular where the noise is
+# large, in particular around x=8: it follows the outliers of the training set.
+# Tuning the hyper-parameters can reduce this effect, as shown later in this example.
 #
 # Analysis of the error metrics
 # -----------------------------
@@ -154,11 +154,13 @@ def highlight_min(x):
 
 
 results = []
-for name, gbr in sorted(all_models.items()):
+for name, model in sorted(all_models.items()):
     metrics = {"model": name}
-    y_pred = gbr.predict(X_train)
-    for alpha in [0.05, 0.5, 0.95]:
-        metrics["pbl=%1.2f" % alpha] = mean_pinball_loss(y_train, y_pred, alpha=alpha)
+    y_pred = model.predict(X_train)
+    for quantile in [0.05, 0.5, 0.95]:
+        metrics["pbl=%1.2f" % quantile] = mean_pinball_loss(
+            y_train, y_pred, alpha=quantile
+        )
     metrics["MSE"] = mean_squared_error(y_train, y_pred)
     results.append(metrics)
 
@@ -181,11 +183,13 @@ pd.DataFrame(results).set_index("model").style.apply(highlight_min)
 #
 # We then do the same on the test set.
 results = []
-for name, gbr in sorted(all_models.items()):
+for name, model in sorted(all_models.items()):
     metrics = {"model": name}
-    y_pred = gbr.predict(X_test)
-    for alpha in [0.05, 0.5, 0.95]:
-        metrics["pbl=%1.2f" % alpha] = mean_pinball_loss(y_test, y_pred, alpha=alpha)
+    y_pred = model.predict(X_test)
+    for quantile in [0.05, 0.5, 0.95]:
+        metrics["pbl=%1.2f" % quantile] = mean_pinball_loss(
+            y_test, y_pred, alpha=quantile
+        )
     metrics["MSE"] = mean_squared_error(y_test, y_pred)
     results.append(metrics)
 
@@ -193,350 +197,275 @@ pd.DataFrame(results).set_index("model").style.apply(highlight_min)
 
 
 # %%
-# Errors are higher meaning the models slightly overfitted the data. It still
-# shows that the best test metric is obtained when the model is trained by
-# minimizing this same metric.
+# The errors are similar to the ones on the training set or lower, because the largest
+# outliers are in the training set. For each pinball loss, the best model on the test
+# set is still the one trained by minimizing this same loss.
 #
-# Note that the conditional median estimator is competitive with the squared
-# error estimator in terms of MSE on the test set: this can be explained by
+# This is not the case for the MSE: the conditional median estimator is slightly
+# better than the squared error estimator on the test set. This can be explained by
 # the fact the squared error estimator is very sensitive to large outliers
 # which can cause significant overfitting. This can be seen on the right hand
 # side of the previous plot. The conditional median estimator is biased
 # (underestimation for this asymmetric noise) but is also naturally robust to
 # outliers and overfits less.
 #
-# Tuning the hyper-parameters of the quantile regressors
-# ------------------------------------------------------
+# Tuning each quantile on the pinball loss
+# ----------------------------------------
 #
-# In the plot above, we observed that the 5th percentile regressor seems to
-# underfit and could not adapt to sinusoidal shape of the signal.
+# So far, we used the same hyper-parameters for all the models, but there is no reason
+# that they are suitable for all the quantiles.
 #
-# The hyper-parameters of the model were approximately hand-tuned for the
-# median regressor and there is no reason that the same hyper-parameters are
-# suitable for the 5th percentile regressor.
-#
-# To confirm this hypothesis, we tune the hyper-parameters of a new regressor
-# of the 5th percentile by selecting the best model parameters by
-# cross-validation on the pinball loss with `alpha=0.05`:
-
-# %%
-from pprint import pprint
-
-from sklearn.experimental import enable_halving_search_cv  # noqa: F401
+# To get a good estimate of a given quantile, we can tune the hyper-parameters by
+# cross-validation on the pinball loss at this level. We do it separately for the
+# 5th and the 95th percentiles:
 from sklearn.metrics import make_scorer
-from sklearn.model_selection import HalvingRandomSearchCV
+from sklearn.model_selection import GridSearchCV
 
-param_grid = dict(
-    learning_rate=[0.05, 0.1, 0.2],
-    max_depth=[2, 5, 10],
-    min_samples_leaf=[5, 10, 20, 40],
-    min_samples_split=[5, 10, 20, 30, 50],
-)
-neg_mean_pinball_loss_05p_scorer = make_scorer(
-    mean_pinball_loss,
-    alpha=0.05,
-    greater_is_better=False,  # maximize the negative loss
-)
-gbr = GradientBoostingRegressor(loss="quantile", alpha=0.05, random_state=0)
-search_05p = HalvingRandomSearchCV(
-    gbr,
-    param_grid,
-    resource="n_estimators",
-    max_resources=250,
-    min_resources=50,
-    scoring=neg_mean_pinball_loss_05p_scorer,
-    n_jobs=2,
-    random_state=0,
-).fit(X_train, y_train)
-pprint(search_05p.best_params_)
+param_grid = {
+    "learning_rate": [0.05, 0.2],
+    "max_iter": [50, 100, 200],
+    "min_samples_leaf": [10, 40],
+}
+tuned_models = {}
+for quantile in [0.05, 0.95]:
+    search = GridSearchCV(
+        HistGradientBoostingRegressor(loss="quantile", quantile=quantile),
+        param_grid,
+        scoring=make_scorer(mean_pinball_loss, alpha=quantile, greater_is_better=False),
+        n_jobs=2,
+    ).fit(X_train, y_train)
+    tuned_models[quantile] = search.best_estimator_
+    print(f"quantile={quantile}: {search.best_params_}")
+
 
 # %%
-# We observe that the hyper-parameters that were hand-tuned for the median
-# regressor are in the same range as the hyper-parameters suitable for the 5th
-# percentile regressor.
-#
-# Let's now tune the hyper-parameters for the 95th percentile regressor. We
-# need to redefine the `scoring` metric used to select the best model, along
-# with adjusting the `alpha` parameter of the inner gradient boosting estimator
-# itself:
-from sklearn.base import clone
+def plot_interval(y_low, y_high, title):
+    plt.figure(figsize=(10, 10))
+    plt.plot(x_plot, f(x_plot), "black", linewidth=3, label=r"$f(x) = x\,\sin(x)$")
+    plt.plot(
+        X_train, y_train, ".", color="gray", markersize=5, label="Training samples"
+    )
+    plt.plot(X_test, y_test, "b.", markersize=10, label="Test observations")
+    plt.fill_between(
+        x_plot.ravel(), y_low, y_high, alpha=0.4, label="Predicted 90% interval"
+    )
+    plt.xlabel("$x$")
+    plt.ylabel("$f(x)$")
+    plt.ylim(-10, 42)
+    plt.legend(loc="upper left")
+    plt.title(title)
+    plt.show()
 
-neg_mean_pinball_loss_95p_scorer = make_scorer(
-    mean_pinball_loss,
-    alpha=0.95,
-    greater_is_better=False,  # maximize the negative loss
+
+plot_interval(
+    tuned_models[0.05].predict(x_plot),
+    tuned_models[0.95].predict(x_plot),
+    title="Gradient boosting, each quantile tuned on the pinball loss",
 )
-search_95p = clone(search_05p).set_params(
-    estimator__alpha=0.95,
-    scoring=neg_mean_pinball_loss_95p_scorer,
-)
-search_95p.fit(X_train, y_train)
-pprint(search_95p.best_params_)
 
 # %%
-# The result shows that the hyper-parameters for the 95th percentile regressor
-# identified by the search procedure are roughly in the same range as the hand-tuned
-# hyper-parameters for the median regressor and the hyper-parameters
-# identified by the search procedure for the 5th percentile regressor. However,
-# the hyper-parameter searches did lead to an improved 90% coverage interval
-# that is comprised by the predictions of those two tuned quantile regressors.
-# Note that the prediction of the upper 95th percentile has a much coarser shape
-# than the prediction of the lower 5th percentile because of the outliers:
-y_lower_plot = search_05p.predict(x_plot)
-y_upper_plot = search_95p.predict(x_plot)
-
-fig = plt.figure(figsize=(10, 10))
-plt.plot(x_plot, f(x_plot), "black", linewidth=3, label=r"$f(x) = x\,\sin(x)$")
-plt.plot(X_test, y_test, "b.", markersize=10, label="Test observations")
-plt.fill_between(
-    x_plot.ravel(),
-    y_lower_plot,
-    y_upper_plot,
-    alpha=0.4,
-    label="Predicted 90% interval",
-)
-plt.xlabel("$x$")
-plt.ylabel("$f(x)$")
-plt.ylim(-10, 25)
-plt.legend(loc="upper left")
-plt.title("Prediction with tuned hyper-parameters")
-plt.show()
-
-# %%
-# The plot looks qualitatively better than for the untuned models, especially
-# for the shape of the of lower quantile.
+# The upper bound is more regular than for the untuned models: the search selected
+# fewer trees for the 95th percentile, which is more sensitive to the outliers.
 #
 # .. _calibration-section:
 #
-# Calibration of the confidence interval
+# Calibration of the prediction interval
 # --------------------------------------
 #
-# We can also evaluate the ability of the two extreme quantile estimators at
-# producing well-calibrated predictions of the 90%-coverage interval
-# (conditional on `X`), meaning that on average 90% of the observations should
-# lie within this interval.
-#
-# To do this we can compute the coverage fraction, i.e. the proportion of
+# The two quantile regressors define a 90% prediction interval: if they are
+# well-calibrated, on average 90% of the observations should lie within this
+# interval. To check it, we compute the coverage fraction, i.e. the proportion of
 # observations that fall within the prediction intervals:
 
 
-def coverage_fraction(y, y_low, y_high):
-    return np.mean(np.logical_and(y >= y_low, y <= y_high))
+def coverage_fraction(y, interval):
+    return np.mean((y >= interval[:, 0]) & (y <= interval[:, 1]))
 
 
-coverage_fraction(y_train, search_05p.predict(X_train), search_95p.predict(X_train))
-
-# %%
-# On the training set the calibration is very close to the expected coverage
-# value of 90%.
-coverage_fraction(y_test, search_05p.predict(X_test), search_95p.predict(X_test))
+for name, X_eval, y_eval in [("train", X_train, y_train), ("test", X_test, y_test)]:
+    interval = np.column_stack([tuned_models[q].predict(X_eval) for q in (0.05, 0.95)])
+    print(f"{name} coverage: {coverage_fraction(y_eval, interval):.1%}")
 
 # %%
-# On the test set, the estimated interval is too narrow to cover 90% of the test
-# points, but it may still hit the right coverage within reasonable statistical
-# uncertainty. We can use :func:`scipy.stats.bootstrap` to measure the
-# variability of the coverage fraction at prediction time, without retraining
-# the models. We use a 95% confidence level for the estimated (bootstrapped)
-# interval of coverage; this is not to be confused with the 90% coverage
-# stemming from our 5% and 95% quantile predictions:
-
-from scipy.stats import bootstrap
-
-train_coverage_bs = bootstrap(
-    (
-        y_train,
-        search_05p.predict(X_train),
-        search_95p.predict(X_train),
-    ),
-    coverage_fraction,
-    paired=True,
-    confidence_level=0.95,
-    n_resamples=1000,
-)
-ci = train_coverage_bs.confidence_interval
-print(
-    f"Training-set coverage lies between {ci.low:.1%} and {ci.high:.1%}, "
-    f"based on a 95% bootstrap confidence interval."
-)
-
-# %%
-# Notice that the interval contains the target value of 90% coverage.
-
-# %%
-test_coverage_bs = bootstrap(
-    (
-        y_test,
-        search_05p.predict(X_test),
-        search_95p.predict(X_test),
-    ),
-    coverage_fraction,
-    paired=True,
-    confidence_level=0.95,
-    n_resamples=1000,
-)
-ci = test_coverage_bs.confidence_interval
-print(
-    f"Test-set coverage lies between {ci.low:.1%} and {ci.high:.1%}, "
-    f"based on a 95% bootstrap confidence interval."
-)
-
-
-# %%
-# The quantile estimates from the tuned models are sadly not well-calibrated on
-# the test set: the width of the estimated confidence interval is too narrow
-# even when taking it's variations into account.
+# The coverage is close to 90% on the training set, but lower on the test set. With
+# only 250 test samples, this is a rough estimate (its standard error is about 2%),
+# but the gap is unlikely to be explained by this uncertainty alone.
 #
-# Coverage alone does not tell how useful an interval is: a very wide interval
-# trivially covers most observations. We therefore also measure the mean width
-# of the interval on the test set, to compare it with random forests below:
+# Tuning on the pinball loss does not guarantee that the interval is
+# well-calibrated. This loss rewards both the calibration of the quantile and how
+# well it follows the variations of the target with `X`: a model can improve on the
+# latter and still have the lowest loss when it is not well-calibrated.
+#
+# Tuning the prediction interval
+# ------------------------------
+#
+# If the goal is to get an interval with a given coverage, it is better to tune the
+# interval itself. Coverage alone is not enough: a very wide interval trivially
+# covers most observations. We therefore look for the narrowest interval among
+# those that reach the target coverage.
+#
+# To do this with the usual scikit-learn tools, we define a small meta-estimator
+# that fits the same regressor for the two quantile levels, and predicts both
+# bounds of the interval:
+from sklearn.base import BaseEstimator, RegressorMixin, clone
 
 
-def mean_width(y_low, y_high):
-    return np.mean(y_high - y_low)
+class PredictionIntervalRegressor(RegressorMixin, BaseEstimator):
+    def __init__(self, estimator, level=0.9):
+        self.estimator = estimator
+        self.level = level
+
+    def fit(self, X, y):
+        q = (1 - self.level) / 2
+        self.lower_ = clone(self.estimator).set_params(quantile=q).fit(X, y)
+        self.upper_ = clone(self.estimator).set_params(quantile=1 - q).fit(X, y)
+        return self
+
+    def predict(self, X):
+        return np.column_stack([self.lower_.predict(X), self.upper_.predict(X)])
 
 
-gbr_y_test_lower = search_05p.predict(X_test)
-gbr_y_test_upper = search_95p.predict(X_test)
+def mean_width(y, interval):
+    return np.mean(interval[:, 1] - interval[:, 0])
+
+
+interval_scoring = {
+    "coverage": make_scorer(coverage_fraction),
+    "width": make_scorer(mean_width),
+}
+
+
+def narrowest_valid_interval(cv_results, min_coverage=0.9):
+    """Index of the narrowest interval that reaches the minimal coverage."""
+    cv_results = pd.DataFrame(cv_results)
+    is_valid = cv_results["mean_test_coverage"] >= min_coverage
+    return cv_results.loc[is_valid, "mean_test_width"].idxmin()
+
+
+# %%
+# We tune the number of trees (`max_iter`), and also the nominal `level` of the
+# interval: as seen above, the coverage on new data can be lower than the nominal
+# level, so a level above 90% can be needed to cover 90% of the observations.
+hgbr_search = GridSearchCV(
+    PredictionIntervalRegressor(
+        HistGradientBoostingRegressor(loss="quantile", min_samples_leaf=40)
+    ),
+    param_grid={
+        "estimator__max_iter": [10, 25, 50, 100, 200],
+        "level": [0.9, 0.92, 0.94, 0.96],
+    },
+    scoring=interval_scoring,
+    refit=narrowest_valid_interval,
+    n_jobs=2,
+).fit(X_train, y_train)
+print(hgbr_search.best_params_)
+
+
+def coverage_and_width_table(search, param_name):
+    """Mean coverage and width of the interval in cross-validation."""
+    cv_results = pd.DataFrame(search.cv_results_).rename(
+        columns={
+            f"param_estimator__{param_name}": param_name,
+            "param_level": "level",
+            "mean_test_coverage": "coverage",
+            "mean_test_width": "width",
+        }
+    )
+    table = cv_results.pivot(
+        index=param_name, columns="level", values=["coverage", "width"]
+    )
+    return table.style.format("{:.1%}", subset=["coverage"]).format(
+        "{:.2f}", subset=["width"]
+    )
+
+
+coverage_and_width_table(hgbr_search, "max_iter")
+
+# %%
+# For a given level, adding trees makes the interval narrower but decreases its
+# coverage, because the models overfit the training set. With `level=0.9`, only the
+# models with 10 or 25 trees reach 90% coverage. With 50 trees, a higher level is
+# needed, and larger models do not reach 90% at any of these levels. The search
+# selects 25 trees with `level=0.9` here, but a higher level can give a narrower
+# interval on other datasets: it is safer to tune both.
+#
+# We check the selected model on the test set, which was not used for the tuning:
+y_pred_interval = hgbr_search.predict(X_test)
 print(
-    "Tuned gradient boosting: "
-    f"coverage = {coverage_fraction(y_test, gbr_y_test_lower, gbr_y_test_upper):.1%}, "
-    f"interval width = {mean_width(gbr_y_test_lower, gbr_y_test_upper):.2f}"
+    f"test coverage: {coverage_fraction(y_test, y_pred_interval):.1%}, "
+    f"mean width: {mean_width(y_test, y_pred_interval):.2f}"
 )
 
 # %%
-# Quantile regression with random forests
+plot_interval(
+    *hgbr_search.predict(x_plot).T,
+    title="Gradient boosting, interval tuned for a 90% coverage",
+)
+
+# %%
+# The coverage is now at least 90%, but the lower bound follows the signal less
+# closely than when it was tuned on the pinball loss: the search selects few trees,
+# because adding more makes the interval narrower but decreases its coverage. Only
+# the average coverage is controlled, so the interval can still be too wide for some
+# values of `X` and too narrow for others.
+#
+# To summarize, tune on the pinball loss to estimate a given quantile, and on the
+# coverage and the width to get a prediction interval.
+#
+# The calibration of a single quantile can be checked in the same way: the quantile
+# at level `q` is the upper bound of an interval whose lower bound is `-inf`, and
+# the coverage of this interval should be `q`. The width of such an interval is
+# infinite, so it cannot be used to compare models: use the pinball loss instead,
+# among the models that are close enough to the expected coverage.
+#
+# Prediction intervals from random forests
 # ----------------------------------------
 #
 # :class:`~sklearn.ensemble.RandomForestRegressor` and
 # :class:`~sklearn.ensemble.ExtraTreesRegressor` also support quantile
-# regression, with one model per quantile level as above. The parameters are
-# named differently: use ``criterion="quantile"`` instead of ``loss="quantile"``,
-# and ``quantile`` instead of ``alpha``.
+# regression, with ``criterion="quantile"`` and the ``quantile`` parameter. The
+# trees are independent: each leaf holds the empirical quantile of the target for
+# the training samples that reach it, and the forest predicts the average of those
+# per-tree quantile estimates.
 #
-# The trees are also fitted differently: they are independent, and each leaf
-# holds the empirical quantile of the target itself rather than of residuals. The
-# forest predicts the average of those per-tree quantile estimates.
+# For forests, the most important parameter to tune is the size of the leaves:
 from sklearn.ensemble import RandomForestRegressor
 
-rf_models = {}
-rf_common_params = dict(
-    n_estimators=200,
-    min_samples_leaf=40,  # same value as for gradient boosting
-    random_state=0,
-)
-for alpha in [0.05, 0.5, 0.95]:
-    rf = RandomForestRegressor(criterion="quantile", quantile=alpha, **rf_common_params)
-    rf_models["rf q %1.2f" % alpha] = rf.fit(X_train, y_train)
+rf_search = GridSearchCV(
+    PredictionIntervalRegressor(
+        RandomForestRegressor(criterion="quantile", n_estimators=100, random_state=0)
+    ),
+    param_grid={
+        "estimator__min_samples_leaf": [5, 10, 20, 40, 80],
+        "level": [0.9, 0.92, 0.94, 0.96],
+    },
+    scoring=interval_scoring,
+    refit=narrowest_valid_interval,
+    n_jobs=2,
+).fit(X_train, y_train)
+print(rf_search.best_params_)
+coverage_and_width_table(rf_search, "min_samples_leaf")
 
 # %%
-rf_y_lower = rf_models["rf q 0.05"].predict(x_plot)
-rf_y_upper = rf_models["rf q 0.95"].predict(x_plot)
-rf_y_med = rf_models["rf q 0.50"].predict(x_plot)
-
-fig = plt.figure(figsize=(10, 10))
-plt.plot(x_plot, f(x_plot), "black", linewidth=3, label=r"$f(x) = x\,\sin(x)$")
-plt.plot(X_test, y_test, "b.", markersize=10, label="Test observations")
-plt.plot(x_plot, rf_y_med, "tab:orange", linewidth=3, label="Predicted median")
-plt.fill_between(
-    x_plot.ravel(),
-    rf_y_lower,
-    rf_y_upper,
-    alpha=0.4,
-    label="Predicted 90% interval",
-)
-plt.xlabel("$x$")
-plt.ylabel("$f(x)$")
-plt.ylim(-10, 25)
-plt.legend(loc="upper left")
-plt.title("Random forest quantile regression")
-plt.show()
-
-# %%
-# The overall shape of the prediction interval is similar to the one obtained
-# with :class:`~sklearn.ensemble.GradientBoostingRegressor`. We measure its
-# coverage and width on the same test set:
-rf_y_test_lower = rf_models["rf q 0.05"].predict(X_test)
-rf_y_test_upper = rf_models["rf q 0.95"].predict(X_test)
+# With small leaves, the coverage is far below 90%, and increasing the level barely
+# helps: with fewer than `1 / min(q, 1 - q)` samples (20 for the 0.05 and 0.95
+# quantiles), the estimate is close to the most extreme sample of the leaf. This
+# biases it towards the center of the distribution, and averaging more trees does not
+# remove this bias. On the other hand, large leaves mix heterogeneous regions of the
+# input space, which gives wider intervals.
+#
+# `min_samples_leaf = 2 / min(q, 1 - q)`, i.e. 40 here, is a reasonable starting
+# point, but the best value depends on the dataset. Gradient boosting is less
+# sensitive to this parameter, because each tree corrects the errors of the previous
+# ones.
+#
+# Finally, we evaluate and plot the selected forest:
+y_pred_interval = rf_search.predict(X_test)
 print(
-    "Random forest: "
-    f"coverage = {coverage_fraction(y_test, rf_y_test_lower, rf_y_test_upper):.1%}, "
-    f"interval width = {mean_width(rf_y_test_lower, rf_y_test_upper):.2f}"
+    f"test coverage: {coverage_fraction(y_test, y_pred_interval):.1%}, "
+    f"mean width: {mean_width(y_test, y_pred_interval):.2f}"
 )
-
-# %%
-# The interval of the random forest is wider than the one of the tuned gradient
-# boosting models, but it reaches the target coverage of 90% on the test set
-# while the gradient boosting one does not.
-#
-# Calibration depends on the tree-growth parameters
-# ----------------------------------------------------
-#
-# A forest's quantile prediction averages many per-tree quantile estimates.
-# Whether the resulting interval is *valid* (close to 90% coverage) is a
-# different question from whether it is *useful* (as narrow as possible for
-# that coverage), and the tree-growth parameters (`max_depth`,
-# `min_samples_leaf`, `min_samples_split`, `max_leaf_nodes`, etc.) affect
-# these two aspects very differently.
-#
-# We compare three configurations, averaging coverage and interval width
-# over 10 random train/test splits to smooth out the noise of evaluating on
-# a single test set:
-for max_depth, min_samples_leaf in [(1, 40), (None, 40), (None, 5)]:
-    coverage = []
-    width = []
-    for split_seed in range(10):
-        X_tr, X_te, y_tr, y_te = train_test_split(X, y, random_state=split_seed)
-        rf_lower = RandomForestRegressor(
-            criterion="quantile",
-            quantile=0.05,
-            n_estimators=200,
-            max_depth=max_depth,
-            min_samples_leaf=min_samples_leaf,
-            random_state=0,
-        ).fit(X_tr, y_tr)
-        rf_upper = RandomForestRegressor(
-            criterion="quantile",
-            quantile=0.95,
-            n_estimators=200,
-            max_depth=max_depth,
-            min_samples_leaf=min_samples_leaf,
-            random_state=0,
-        ).fit(X_tr, y_tr)
-        lower_pred, upper_pred = rf_lower.predict(X_te), rf_upper.predict(X_te)
-        coverage.append(coverage_fraction(y_te, lower_pred, upper_pred))
-        width.append(mean_width(lower_pred, upper_pred))
-
-    print(
-        f"max_depth={max_depth!s:<4} min_samples_leaf={min_samples_leaf:<2} "
-        f"coverage = {np.mean(coverage):>5.1%}  "
-        f"interval width = {np.mean(width):>4.2f}"
-    )
-
-# %%
-# With `min_samples_leaf=40`, both `max_depth=1` and `max_depth=None` land close
-# to the target 90% coverage: on this dataset, depth alone has little effect on
-# the coverage. Where they do differ is efficiency: shallow trees produce leaves
-# that mix together heterogeneous regions of the input space, so their
-# (still valid) interval is needlessly wide.
-#
-# `min_samples_leaf=5` tells a different story: coverage drops to ~69%, well
-# short of the 90% target. Leaves this small do not contain enough samples to
-# estimate the 5th/95th percentiles, so the interval is both invalid and
-# (deceptively) narrower.
-#
-# For forests, small leaves bias extreme quantiles towards the center of the
-# distribution: with fewer than `1 / min(alpha, 1 - alpha)` samples (20 for
-# `alpha=0.05`/`0.95`), the estimate is close to the most extreme sample of the
-# leaf. Averaging more trees does not remove this bias. Larger leaves reduce it,
-# but they also mix heterogeneous regions of the input space.
-#
-# `min_samples_leaf=40`, i.e. `2 / min(alpha, 1 - alpha)`, is a reasonable starting
-# point: about 2 samples of each leaf lie beyond the estimated quantile. The best
-# value depends on the dataset. To get a prediction interval, tune it by
-# cross-validation for the narrowest interval that reaches a minimal coverage.
-# Tuning each quantile on the pinball loss does not control the coverage of the
-# interval: this is what we did for gradient boosting above, and its coverage on
-# the test set is well below 90%.
-#
-# Gradient boosting is less sensitive to the size of the leaves, because each tree
-# corrects the errors of the previous ones.
+plot_interval(
+    *rf_search.predict(x_plot).T,
+    title="Random forest, interval tuned for a 90% coverage",
+)
